@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read version
+        id: v
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build
+        env:
+          # Installed copies check this address for updates.
+          PREVI_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download
+        run: cargo build --release --locked
+
+      - name: Gather files
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8076/pdfium-win-x64.tgz" -OutFile pdfium.tgz
+          New-Item -ItemType Directory pdfium, publish | Out-Null
+          tar -xzf pdfium.tgz -C pdfium
+          Copy-Item target/release/previ.exe publish/
+          Copy-Item pdfium/bin/pdfium.dll publish/
+          Copy-Item LICENSE publish/
+
+      - name: Package and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          $repo = "https://github.com/${{ github.repository }}"
+          dotnet tool install -g vpk --version 0.0.1298
+          # Previous release lets vpk build small delta updates; fine if there is none yet.
+          vpk download github --repoUrl $repo --token $env:GH_TOKEN
+          vpk pack --packId Previ --packVersion $v --packDir publish --mainExe previ.exe --packTitle Previ --packAuthors Previ --icon assets/icon.ico
+          vpk upload github --repoUrl $repo --token $env:GH_TOKEN --publish --releaseName "Previ $v" --tag "v$v"

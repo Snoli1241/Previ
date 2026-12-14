@@ -1,0 +1,14 @@
+/target
+/publish
+/Releases
+/pdfium
+*.tgz
+*.dll
+*.so
+*.dylib
+*.pdb
+# never commit keys or secrets
+.env
+*.key
+*.pem
+*.pfx
