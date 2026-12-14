@@ -2796,6 +2796,8 @@ impl App {
         }
         match answer {
             Some(true) => {
+                // you've chosen; don't ask again whatever Windows reports
+                crate::shell::set_flag("never_ask_default");
                 crate::shell::open_default_settings();
                 self.ask_default = AskDefault::Done;
                 dialog_closed(ctx, id);

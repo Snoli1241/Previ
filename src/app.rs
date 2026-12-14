@@ -475,7 +475,17 @@ impl App {
             focus_page_input: false,
             upd_auto: false,
             export_seq: 0,
-            ask_default: if !files.is_empty() || crate::shell::flag("never_ask_default") || crate::shell::is_default() { AskDefault::Done } else { AskDefault::Pending },
+            ask_default: {
+                // opened by double-clicking a PDF: Previ is clearly the PDF app, stop asking
+                if !files.is_empty() {
+                    crate::shell::set_flag("never_ask_default");
+                }
+                if crate::shell::flag("never_ask_default") || crate::shell::is_default() {
+                    AskDefault::Done
+                } else {
+                    AskDefault::Pending
+                }
+            },
             ask_never: false,
             upd_restart_at: None,
             select_page_input: false,

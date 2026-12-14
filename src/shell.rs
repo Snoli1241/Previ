@@ -74,24 +74,41 @@ pub fn unregister() {
     refresh_icons();
 }
 
-/// True when Windows opens .pdf files with Previ. Newer Windows 11 builds keep the choice in
-/// `UserChoiceLatest`, older ones in `UserChoice`; either one naming Previ counts.
+/// True when Windows opens .pdf files with Previ. Asks Windows itself which program opens .pdf
+/// (the same lookup Explorer uses), and also checks both places Windows 10/11 keep the choice.
 #[cfg(windows)]
 pub fn is_default() -> bool {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
+    // 1. ask Windows
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn AssocQueryStringW(flags: u32, str: u32, assoc: *const u16, extra: *const u16, out: *mut u16, out_len: *mut u32) -> i32;
+    }
+    const ASSOCSTR_EXECUTABLE: u32 = 2;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let ext = wide(".pdf");
+    let verb = wide("open");
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: valid, NUL-terminated inputs and an output buffer of `len` u16s
+    let hr = unsafe { AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, ext.as_ptr(), verb.as_ptr(), buf.as_mut_ptr(), &mut len) };
+    if hr == 0 {
+        let exe = String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]).to_ascii_lowercase();
+        if exe.ends_with("previ.exe") {
+            return true;
+        }
+    }
+    // 2. the registry: UserChoiceLatest (newer Windows 11, ProgId is a value or a subkey) and
+    //    UserChoice (older)
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf";
     let is_previ = |p: &str| {
         let p = p.to_ascii_lowercase();
         p == "previ.pdf" || p.contains("previ.exe")
     };
-    ["UserChoiceLatest", "UserChoice"].iter().any(|k| {
-        hkcu.open_subkey(format!("{base}\\{k}"))
-            .and_then(|key| key.get_value::<String, _>("ProgId"))
-            .map(|p| is_previ(&p))
-            .unwrap_or(false)
-    })
+    let read = |path: String| hkcu.open_subkey(path).and_then(|k| k.get_value::<String, _>("ProgId")).map(|p| is_previ(&p)).unwrap_or(false);
+    read(format!("{base}\\UserChoiceLatest")) || read(format!("{base}\\UserChoiceLatest\\ProgId")) || read(format!("{base}\\UserChoice"))
 }
 
 /// Opens Windows' Default apps settings at Previ's page (Windows only lets the user pick the
