@@ -74,16 +74,24 @@ pub fn unregister() {
     refresh_icons();
 }
 
-/// True when Windows opens .pdf files with Previ.
+/// True when Windows opens .pdf files with Previ. Newer Windows 11 builds keep the choice in
+/// `UserChoiceLatest`, older ones in `UserChoice`; either one naming Previ counts.
 #[cfg(windows)]
 pub fn is_default() -> bool {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice")
-        .and_then(|k| k.get_value::<String, _>("ProgId"))
-        .map(|p| p.eq_ignore_ascii_case("Previ.PDF") || p.to_ascii_lowercase().contains("previ.exe"))
-        .unwrap_or(false)
+    let base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf";
+    let is_previ = |p: &str| {
+        let p = p.to_ascii_lowercase();
+        p == "previ.pdf" || p.contains("previ.exe")
+    };
+    ["UserChoiceLatest", "UserChoice"].iter().any(|k| {
+        hkcu.open_subkey(format!("{base}\\{k}"))
+            .and_then(|key| key.get_value::<String, _>("ProgId"))
+            .map(|p| is_previ(&p))
+            .unwrap_or(false)
+    })
 }
 
 /// Opens Windows' Default apps settings at Previ's page (Windows only lets the user pick the

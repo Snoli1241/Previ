@@ -18,17 +18,24 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let new_window = args.iter().any(|a| a == "--new-window");
     let files: Vec<PathBuf> = args.iter().filter(|a| a.to_lowercase().ends_with(".pdf")).map(PathBuf::from).filter(|p| p.is_file()).collect();
-    let tabs = previ::shell::setting("open_in").as_deref() != Some("windows");
     // opened from Explorer while Previ is already running: hand the files to that window
-    if tabs && !new_window && !files.is_empty() && previ::instance::forward(&files) {
+    if !new_window && !files.is_empty() && previ::instance::forward(&files) {
         return Ok(());
     }
+    // a tab dragged out of another window opens where it was dropped
+    let at: Option<[f32; 2]> = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|v| {
+        let (x, y) = v.split_once(',')?;
+        Some([x.parse().ok()?, y.parse().ok()?])
+    });
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut vp = egui::ViewportBuilder::default().with_title("Previ").with_inner_size([1200.0, 820.0]).with_min_inner_size([640.0, 420.0]).with_drag_and_drop(true);
     if let Some(i) = icon {
         vp = vp.with_icon(std::sync::Arc::new(i));
     }
-    let opts = eframe::NativeOptions { viewport: vp, centered: true, ..Default::default() };
+    if let Some(p) = at {
+        vp = vp.with_position(p);
+    }
+    let opts = eframe::NativeOptions { viewport: vp, centered: at.is_none(), ..Default::default() };
     eframe::run_native(
         "Previ",
         opts,

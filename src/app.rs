@@ -376,6 +376,8 @@ pub struct App {
     upd_status: UpdStatus,
     gear_rect: Rect,
     tab_cycle: Option<bool>,
+    tab_drag_pos: Pos2,
+    tab_out: bool,
 }
 
 impl App {
@@ -464,7 +466,7 @@ impl App {
             focus_page_input: false,
             upd_auto: false,
             export_seq: 0,
-            ask_default: if crate::shell::flag("never_ask_default") || crate::shell::is_default() { AskDefault::Done } else { AskDefault::Pending },
+            ask_default: if !files.is_empty() || crate::shell::flag("never_ask_default") || crate::shell::is_default() { AskDefault::Done } else { AskDefault::Pending },
             ask_never: false,
             upd_restart_at: None,
             select_page_input: false,
@@ -472,13 +474,15 @@ impl App {
             tabs: vec![TabMeta { id: 1, doc: DocTab::default(), opened: -10.0, closing: None }],
             active: 0,
             tab_seq: 1,
-            open_in: if crate::shell::setting("open_in").as_deref() == Some("windows") { OpenIn::Windows } else { OpenIn::Tabs },
+            open_in: OpenIn::Tabs,
             settings_open: None,
             tab_drag: None,
             closing_window: false,
             inbox,
             gear_rect: Rect::NOTHING,
             tab_cycle: None,
+            tab_drag_pos: Pos2::ZERO,
+            tab_out: false,
             upd_status: if crate::updates::update_url().is_some() { UpdStatus::Checking } else { UpdStatus::DevBuild },
             doc_t0: -10.0,
         };

@@ -60,8 +60,7 @@ impl eframe::App for App {
         self.find_bar(ctx, &pal);
         self.overlays(ctx, &pal);
         self.menu_overlay(ctx, &pal);
-        let gr = self.gear_rect;
-        self.settings_popover(ctx, &pal, gr);
+
         tooltip_overlay(ctx, &pal);
         self.export_dialog(ctx, &pal);
         self.confirm_dialog(ctx, &pal);
@@ -358,11 +357,7 @@ impl App {
                 if tbtn(ui, pal, Some(Ic::Open), "Open", Btn::Plain, true, false).tip("Open (Ctrl O)").clicked() {
                     self.open_dialog(None);
                 }
-                let gear = ibtn(ui, pal, Ic::Settings, "Settings", true, self.settings_open.is_some());
-                if gear.clicked() {
-                    self.settings_open = if self.settings_open.is_some() { None } else { Some(ctx.input(|i| i.time)) };
-                }
-                self.gear_rect = gear.rect;
+
                 if doc_t > 0.0 {
                     let (dy, op) = rise_at(0.05);
                     set_rise((dy, op * doc_t));
@@ -402,110 +397,6 @@ impl App {
                 set_rise((0.0, 1.0));
             });
         });
-    }
-
-    /// The Settings popover under the gear button.
-    fn settings_popover(&mut self, ctx: &Context, pal: &Pal, anchor: Rect) {
-        let Some(t0) = self.settings_open else { return };
-        let now = ctx.input(|i| i.time);
-        let age = (now - t0) as f32;
-        let t = theme::spring((age / 0.25).min(1.0));
-        let fade = (age / 0.14).min(1.0);
-        if age < 0.3 {
-            ctx.request_repaint();
-        }
-        let w = 300.0;
-        let pos = pos2((anchor.center().x - w / 2.0).min(ctx.screen_rect().max.x - w - 10.0), anchor.max.y + 8.0);
-        spring_layer(ctx, LayerId::new(Order::Foreground, Id::new("settings")), pos2(anchor.center().x, anchor.max.y), t, -6.0, 0.96);
-        let mut close = false;
-        let r = Area::new(Id::new("settings")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-            ui.multiply_opacity(fade);
-            Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line2)).corner_radius(14).inner_margin(Margin::same(14)).shadow(egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(if pal.dark { 150 } else { 45 }) }).show(ui, |ui| {
-                ui.set_width(w - 28.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(RichText::new("Settings").font(FontId::new(14.0, FontFamily::Name("medium".into()))).color(pal.ink));
-                ui.add_space(2.0);
-                // Open PDFs in: tabs / separate windows
-                ui.label(RichText::new("Open PDFs in").size(12.0).color(pal.mute));
-                let (seg, _) = ui.allocate_exact_size(vec2(w - 28.0, 34.0), Sense::hover());
-                ui.painter().rect(seg, 10.0, pal.bg, Stroke::new(1.0, pal.line), StrokeKind::Inside);
-                let half = (seg.width() - 6.0) / 2.0;
-                let ix = theme::anim(ctx, Id::new("set_ind"), if self.open_in == OpenIn::Tabs { 0.0 } else { 1.0 }, 0.3, theme::spring);
-                let ind = Rect::from_min_size(pos2(seg.min.x + 3.0 + ix * half, seg.min.y + 3.0), vec2(half, seg.height() - 6.0));
-                ui.painter().rect(ind, 8.0, pal.acc_soft, Stroke::NONE, StrokeKind::Inside);
-                for (k, (label, mode)) in [("Tabs", OpenIn::Tabs), ("Separate windows", OpenIn::Windows)].into_iter().enumerate() {
-                    let br = Rect::from_min_size(pos2(seg.min.x + 3.0 + k as f32 * half, seg.min.y + 3.0), vec2(half, seg.height() - 6.0));
-                    let resp = ui.interact(br, Id::new(("set_seg", k)), Sense::click());
-                    let on = self.open_in == mode;
-                    let h = theme::anim(ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
-                    let c = if on { pal.acc } else { theme::lerp_c(pal.mute, pal.ink, h) };
-                    let f = if on { FontId::new(13.0, FontFamily::Name("medium".into())) } else { FontId::proportional(13.0) };
-                    ui.painter().text(br.center(), Align2::CENTER_CENTER, label, f, c);
-                    if resp.clicked() && !on {
-                        self.open_in = mode;
-                        crate::shell::set_setting("open_in", if mode == OpenIn::Tabs { "tabs" } else { "windows" });
-                    }
-                }
-                ui.label(RichText::new(if self.open_in == OpenIn::Tabs { "PDFs you open join this window as tabs." } else { "Each PDF opens in its own window." }).size(12.0).color(pal.faint));
-                ui.add_space(2.0);
-                let line = |ui: &mut Ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(w - 28.0, 1.0), Sense::hover());
-                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, pal.line));
-                };
-                line(ui);
-                // default app
-                if cfg!(windows) || std::env::var("PREVI_ASK_DEFAULT").map(|v| !v.is_empty()).unwrap_or(false) {
-                    ui.horizontal(|ui| {
-                        let is_def = crate::shell::is_default();
-                        ui.label(RichText::new("Default PDF app").size(13.0).color(pal.ink));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if is_def {
-                                ui.label(RichText::new("Previ ✓").size(12.5).color(pal.acc));
-                            } else if tbtn(ui, pal, None, "Make default", Btn::Ghost, true, false).clicked() {
-                                crate::shell::open_default_settings();
-                                self.toast(ctx, "Choose Previ for .pdf in the settings that just opened");
-                                close = true;
-                            }
-                        });
-                    });
-                    line(ui);
-                }
-                // version and updates
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Previ {}", crate::updates::version())).size(13.0).color(pal.ink));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        match self.upd_status.clone() {
-                            UpdStatus::Ready(v) => {
-                                if tbtn(ui, pal, None, &format!("Update to {v}"), Btn::Primary, true, false).clicked() {
-                                    if self.any_dirty() {
-                                        self.toast(ctx, "Export your changes first, or Previ updates next time you open it");
-                                    } else {
-                                        self.busy = Some(("Restarting".into(), 1.0));
-                                        self.upd_restart_at = Some(now + 0.25);
-                                    }
-                                    close = true;
-                                }
-                            }
-                            s => {
-                                let txt = match s {
-                                    UpdStatus::Checking => "Checking for updates…".to_string(),
-                                    UpdStatus::UpToDate => "Up to date".to_string(),
-                                    UpdStatus::Downloading(f) => format!("Downloading update {:.0}%", f * 100.0),
-                                    UpdStatus::Failed => "Couldn't check for updates".to_string(),
-                                    UpdStatus::DevBuild => "Development build".to_string(),
-                                    UpdStatus::Ready(_) => unreachable!(),
-                                };
-                                ui.label(RichText::new(txt).size(12.5).color(pal.mute));
-                            }
-                        }
-                    });
-                });
-            });
-        });
-        let inside = ctx.input(|i| i.pointer.interact_pos()).map(|p| r.response.rect.contains(p) || anchor.contains(p)).unwrap_or(false);
-        if close || ctx.input(|i| i.key_pressed(Key::Escape)) || (ctx.input(|i| i.pointer.any_pressed()) && !inside && age > 0.05) {
-            self.settings_open = None;
-        }
     }
 
     // ------------------------------------------------------------ tabs
@@ -552,7 +443,7 @@ impl App {
                 let gx = if drag_id == Some(id) { tx } else { gx };
                 let mut r = Rect::from_min_size(pos2(gx, strip.min.y), vec2(w, strip.height()));
                 if let (Some((did, off)), Some(p)) = (self.tab_drag, ctx.input(|i| i.pointer.hover_pos())) {
-                    if did == id {
+                    if did == id && !self.tab_out {
                         r = r.translate(vec2(p.x - off - r.min.x, 0.0));
                     }
                 }
@@ -561,7 +452,8 @@ impl App {
                 let at = theme::anim(ctx, Id::new(("tab_a", id)), if active { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
                 let hv = theme::anim(ctx, Id::new(("tab_h", id)), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
                 let mut p = ui.painter().clone();
-                p.multiply_opacity(alpha);
+                let lifted = drag_id == Some(id) && self.tab_out;
+                p.multiply_opacity(alpha * if lifted { 0.35 } else { 1.0 });
                 if at > 0.01 {
                     p.add(egui::epaint::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha((40.0 * at) as u8) }.as_shape(r, 9));
                 }
@@ -617,29 +509,45 @@ impl App {
                     }
                 }
             }
-            // reorder while dragging: move the tab to where the pointer is
-            if let (Some((did, _)), Some(p)) = (self.tab_drag, ctx.input(|i| i.pointer.hover_pos())) {
-                if let Some(from) = self.tab_index(did) {
-                    let to = slots.iter().position(|s| p.x < s.1 + s.2 / 2.0).unwrap_or(slots.len()).min(self.tabs.len() - 1);
-                    let to = if to > from { to - 1 } else { to };
-                    if to != from && self.tabs.get(to).map(|t| t.closing.is_none()).unwrap_or(false) {
-                        let t = self.tabs.remove(from);
-                        self.tabs.insert(to, t);
-                        // keep the same document active
-                        if self.active == from {
-                            self.active = to;
-                        } else if from < self.active && to >= self.active {
-                            self.active -= 1;
-                        } else if from > self.active && to <= self.active {
-                            self.active += 1;
+            // dragging: reorder inside the strip, or pull the tab out to give it its own window
+            if let Some((did, _)) = self.tab_drag {
+                let ptr = ctx.input(|i| i.pointer.latest_pos());
+                if let Some(p) = ptr {
+                    self.tab_drag_pos = p;
+                }
+                let p = self.tab_drag_pos;
+                let out = ptr.is_none() || p.y > strip.max.y + 44.0 || p.y < full.min.y - 24.0 || !ctx.screen_rect().contains(p);
+                self.tab_out = out;
+                if !out {
+                    if let Some(from) = self.tab_index(did) {
+                        let to = slots.iter().position(|s| p.x < s.1 + s.2 / 2.0).unwrap_or(slots.len()).min(self.tabs.len() - 1);
+                        let to = if to > from { to - 1 } else { to };
+                        if to != from && self.tabs.get(to).map(|t| t.closing.is_none()).unwrap_or(false) {
+                            let t = self.tabs.remove(from);
+                            self.tabs.insert(to, t);
+                            // keep the same document active
+                            if self.active == from {
+                                self.active = to;
+                            } else if from < self.active && to >= self.active {
+                                self.active -= 1;
+                            } else if from > self.active && to <= self.active {
+                                self.active += 1;
+                            }
                         }
                     }
+                } else if let Some(k) = self.tab_index(did) {
+                    self.tab_ghost(ctx, pal, k, p);
                 }
-                ctx.set_cursor_icon(CursorIcon::Grabbing);
+                ctx.set_cursor_icon(if out { CursorIcon::Move } else { CursorIcon::Grabbing });
                 ctx.request_repaint();
-            }
-            if ctx.input(|i| i.pointer.primary_released()) {
-                self.tab_drag = None;
+                // released (inside or outside the window)
+                if !ctx.input(|i| i.pointer.primary_down()) {
+                    self.tab_drag = None;
+                    if out {
+                        self.tab_to_window(ctx, did, p);
+                    }
+                    self.tab_out = false;
+                }
             }
             // new tab
             let pr = Rect::from_min_size(pos2(x + 2.0, strip.min.y + 1.0), vec2(30.0, 30.0));
@@ -665,6 +573,48 @@ impl App {
                 self.menu = Some(Menu { at, items, t0: now });
             }
         });
+    }
+
+    /// The card that follows the pointer while a tab is dragged out of the strip.
+    fn tab_ghost(&self, ctx: &Context, pal: &Pal, k: usize, p: Pos2) {
+        let blocked = self.tab_dirty(k);
+        let has_file = (if k == self.active { &self.paths } else { &self.tabs[k].doc.paths }).first().is_some();
+        let t = theme::anim_from(ctx, Id::new("tab_ghost"), 0.0, 1.0, 0.25, theme::spring);
+        let layer = LayerId::new(Order::Tooltip, Id::new("tab_ghost_layer"));
+        spring_layer(ctx, layer, p, t, 0.0, 0.9);
+        Area::new(Id::new("tab_ghost_layer")).order(Order::Tooltip).fixed_pos(p + vec2(-90.0, -16.0)).interactable(false).show(ctx, |ui| {
+            Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.5, if blocked || !has_file { pal.line2 } else { pal.acc })).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).shadow(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if pal.dark { 140 } else { 50 }) }).show(ui, |ui| {
+                ui.set_min_width(180.0);
+                ui.add(Label::new(RichText::new(self.tab_name(k)).font(FontId::new(13.0, FontFamily::Name("medium".into()))).color(pal.ink)).wrap_mode(TextWrapMode::Truncate));
+                let note = if !has_file {
+                    "Nothing to open in a new window"
+                } else if blocked {
+                    "Export your changes first"
+                } else {
+                    "Release to open in a new window"
+                };
+                ui.label(RichText::new(note).size(12.0).color(if blocked || !has_file { pal.mute } else { pal.acc }));
+            });
+        });
+    }
+
+    /// Opens a dragged-out tab's PDF in a new window where it was dropped, and closes the tab.
+    fn tab_to_window(&mut self, ctx: &Context, id: u64, drop: Pos2) {
+        theme::anim_reset(ctx, Id::new("tab_ghost"));
+        let Some(k) = self.tab_index(id) else { return };
+        let path = (if k == self.active { &self.paths } else { &self.tabs[k].doc.paths }).first().cloned();
+        let Some(path) = path else { return };
+        if self.tab_dirty(k) {
+            self.toast(ctx, "Export your changes first, then drag the tab out");
+            return;
+        }
+        // where on screen it was dropped (the new window's corner lands just up-left of it)
+        let origin = ctx.input(|i| i.viewport().inner_rect).map(|r| r.min).unwrap_or(Pos2::ZERO);
+        let at = origin + drop.to_vec2() - vec2(140.0, 26.0);
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg("--new-window").arg("--at").arg(format!("{:.0},{:.0}", at.x.max(0.0), at.y.max(0.0))).arg(&path).spawn();
+            self.close_tab(ctx, k);
+        }
     }
 
     /// Ctrl+T / the + button: pick PDFs to open in new tabs.

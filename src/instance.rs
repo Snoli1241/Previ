@@ -46,6 +46,10 @@ pub fn forward(files: &[PathBuf]) -> bool {
 
 /// Starts listening for files from later launches; they arrive on `tx`.
 pub fn listen(tx: Sender<Vec<PathBuf>>, wake: impl Fn() + Send + 'static) {
+    // another Previ window already takes files from Explorer: leave that job to it
+    if forward(&[]) {
+        return;
+    }
     let Ok(l) = TcpListener::bind(("127.0.0.1", 0)) else { return };
     let Ok(addr) = l.local_addr() else { return };
     let key = random_key();
