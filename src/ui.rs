@@ -1,9 +1,37 @@
 // UI half of App (included from app.rs so it shares private types).
 
 impl eframe::App for App {
+    /// Ctrl+Tab switches tabs; take it out before egui uses Tab to move keyboard focus.
+    fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {
+        let mut cycle = None;
+        raw.events.retain(|e| match e {
+            Event::Key { key: Key::Tab, pressed, modifiers, .. } if modifiers.command => {
+                if *pressed {
+                    cycle = Some(modifiers.shift);
+                }
+                false
+            }
+            _ => true,
+        });
+        if cycle.is_some() {
+            self.tab_cycle = cycle;
+        }
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.now = ctx.input(|i| i.time);
+        self.reap_tabs();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing_window && self.any_dirty() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            let n = (0..self.tabs.len()).filter(|&k| self.tabs[k].closing.is_none() && self.tab_dirty(k)).count();
+            self.confirm = Some(Confirm {
+                title: "Quit Previ?".into(),
+                text: if n > 1 { format!("{n} documents have changes that haven't been exported and will be lost.") } else { "You have changes that haven't been exported and will be lost.".into() },
+                ok: "Quit without exporting".into(),
+                action: Pending::CloseWindow,
+            });
+        }
         self.finish_delete(ctx);
         if self.page_seen.len() != self.pages.len() {
             let now = self.now;
@@ -25,12 +53,15 @@ impl eframe::App for App {
             self.keys(ctx);
         }
         self.top_bar(ctx, &pal);
+        self.tab_bar(ctx, &pal);
         self.side_panel(ctx, &pal);
         CentralPanel::default().frame(Frame::NONE.fill(pal.canvas)).show(ctx, |ui| self.viewer(ui, &pal));
         self.edit_toolbar(ctx, &pal);
         self.find_bar(ctx, &pal);
         self.overlays(ctx, &pal);
         self.menu_overlay(ctx, &pal);
+        let gr = self.gear_rect;
+        self.settings_popover(ctx, &pal, gr);
         tooltip_overlay(ctx, &pal);
         self.export_dialog(ctx, &pal);
         self.confirm_dialog(ctx, &pal);
@@ -327,6 +358,11 @@ impl App {
                 if tbtn(ui, pal, Some(Ic::Open), "Open", Btn::Plain, true, false).tip("Open (Ctrl O)").clicked() {
                     self.open_dialog(None);
                 }
+                let gear = ibtn(ui, pal, Ic::Settings, "Settings", true, self.settings_open.is_some());
+                if gear.clicked() {
+                    self.settings_open = if self.settings_open.is_some() { None } else { Some(ctx.input(|i| i.time)) };
+                }
+                self.gear_rect = gear.rect;
                 if doc_t > 0.0 {
                     let (dy, op) = rise_at(0.05);
                     set_rise((dy, op * doc_t));
@@ -366,6 +402,276 @@ impl App {
                 set_rise((0.0, 1.0));
             });
         });
+    }
+
+    /// The Settings popover under the gear button.
+    fn settings_popover(&mut self, ctx: &Context, pal: &Pal, anchor: Rect) {
+        let Some(t0) = self.settings_open else { return };
+        let now = ctx.input(|i| i.time);
+        let age = (now - t0) as f32;
+        let t = theme::spring((age / 0.25).min(1.0));
+        let fade = (age / 0.14).min(1.0);
+        if age < 0.3 {
+            ctx.request_repaint();
+        }
+        let w = 300.0;
+        let pos = pos2((anchor.center().x - w / 2.0).min(ctx.screen_rect().max.x - w - 10.0), anchor.max.y + 8.0);
+        spring_layer(ctx, LayerId::new(Order::Foreground, Id::new("settings")), pos2(anchor.center().x, anchor.max.y), t, -6.0, 0.96);
+        let mut close = false;
+        let r = Area::new(Id::new("settings")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            ui.multiply_opacity(fade);
+            Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line2)).corner_radius(14).inner_margin(Margin::same(14)).shadow(egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(if pal.dark { 150 } else { 45 }) }).show(ui, |ui| {
+                ui.set_width(w - 28.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(RichText::new("Settings").font(FontId::new(14.0, FontFamily::Name("medium".into()))).color(pal.ink));
+                ui.add_space(2.0);
+                // Open PDFs in: tabs / separate windows
+                ui.label(RichText::new("Open PDFs in").size(12.0).color(pal.mute));
+                let (seg, _) = ui.allocate_exact_size(vec2(w - 28.0, 34.0), Sense::hover());
+                ui.painter().rect(seg, 10.0, pal.bg, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+                let half = (seg.width() - 6.0) / 2.0;
+                let ix = theme::anim(ctx, Id::new("set_ind"), if self.open_in == OpenIn::Tabs { 0.0 } else { 1.0 }, 0.3, theme::spring);
+                let ind = Rect::from_min_size(pos2(seg.min.x + 3.0 + ix * half, seg.min.y + 3.0), vec2(half, seg.height() - 6.0));
+                ui.painter().rect(ind, 8.0, pal.acc_soft, Stroke::NONE, StrokeKind::Inside);
+                for (k, (label, mode)) in [("Tabs", OpenIn::Tabs), ("Separate windows", OpenIn::Windows)].into_iter().enumerate() {
+                    let br = Rect::from_min_size(pos2(seg.min.x + 3.0 + k as f32 * half, seg.min.y + 3.0), vec2(half, seg.height() - 6.0));
+                    let resp = ui.interact(br, Id::new(("set_seg", k)), Sense::click());
+                    let on = self.open_in == mode;
+                    let h = theme::anim(ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                    let c = if on { pal.acc } else { theme::lerp_c(pal.mute, pal.ink, h) };
+                    let f = if on { FontId::new(13.0, FontFamily::Name("medium".into())) } else { FontId::proportional(13.0) };
+                    ui.painter().text(br.center(), Align2::CENTER_CENTER, label, f, c);
+                    if resp.clicked() && !on {
+                        self.open_in = mode;
+                        crate::shell::set_setting("open_in", if mode == OpenIn::Tabs { "tabs" } else { "windows" });
+                    }
+                }
+                ui.label(RichText::new(if self.open_in == OpenIn::Tabs { "PDFs you open join this window as tabs." } else { "Each PDF opens in its own window." }).size(12.0).color(pal.faint));
+                ui.add_space(2.0);
+                let line = |ui: &mut Ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(w - 28.0, 1.0), Sense::hover());
+                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, pal.line));
+                };
+                line(ui);
+                // default app
+                if cfg!(windows) || std::env::var("PREVI_ASK_DEFAULT").map(|v| !v.is_empty()).unwrap_or(false) {
+                    ui.horizontal(|ui| {
+                        let is_def = crate::shell::is_default();
+                        ui.label(RichText::new("Default PDF app").size(13.0).color(pal.ink));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if is_def {
+                                ui.label(RichText::new("Previ ✓").size(12.5).color(pal.acc));
+                            } else if tbtn(ui, pal, None, "Make default", Btn::Ghost, true, false).clicked() {
+                                crate::shell::open_default_settings();
+                                self.toast(ctx, "Choose Previ for .pdf in the settings that just opened");
+                                close = true;
+                            }
+                        });
+                    });
+                    line(ui);
+                }
+                // version and updates
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Previ {}", crate::updates::version())).size(13.0).color(pal.ink));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match self.upd_status.clone() {
+                            UpdStatus::Ready(v) => {
+                                if tbtn(ui, pal, None, &format!("Update to {v}"), Btn::Primary, true, false).clicked() {
+                                    if self.any_dirty() {
+                                        self.toast(ctx, "Export your changes first, or Previ updates next time you open it");
+                                    } else {
+                                        self.busy = Some(("Restarting".into(), 1.0));
+                                        self.upd_restart_at = Some(now + 0.25);
+                                    }
+                                    close = true;
+                                }
+                            }
+                            s => {
+                                let txt = match s {
+                                    UpdStatus::Checking => "Checking for updates…".to_string(),
+                                    UpdStatus::UpToDate => "Up to date".to_string(),
+                                    UpdStatus::Downloading(f) => format!("Downloading update {:.0}%", f * 100.0),
+                                    UpdStatus::Failed => "Couldn't check for updates".to_string(),
+                                    UpdStatus::DevBuild => "Development build".to_string(),
+                                    UpdStatus::Ready(_) => unreachable!(),
+                                };
+                                ui.label(RichText::new(txt).size(12.5).color(pal.mute));
+                            }
+                        }
+                    });
+                });
+            });
+        });
+        let inside = ctx.input(|i| i.pointer.interact_pos()).map(|p| r.response.rect.contains(p) || anchor.contains(p)).unwrap_or(false);
+        if close || ctx.input(|i| i.key_pressed(Key::Escape)) || (ctx.input(|i| i.pointer.any_pressed()) && !inside && age > 0.05) {
+            self.settings_open = None;
+        }
+    }
+
+    // ------------------------------------------------------------ tabs
+
+    fn tab_bar(&mut self, ctx: &Context, pal: &Pal) {
+        let live = self.tabs.iter().filter(|t| t.closing.is_none()).count();
+        let show = theme::anim(ctx, Id::new("tabs_h"), if live >= 2 { 1.0 } else { 0.0 }, 0.28, theme::ease_out);
+        if show <= 0.001 {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let h = (38.0 * show).round().max(1.0);
+        TopBottomPanel::top("tabs").exact_height(h).show_separator_line(false).frame(Frame::NONE.fill(pal.bg)).show(ctx, |ui| {
+            let full = ui.max_rect();
+            ui.set_clip_rect(full);
+            ui.painter().hline(full.x_range(), full.max.y - 0.5, Stroke::new(1.0, pal.line));
+            ui.multiply_opacity(show);
+            let strip = Rect::from_min_max(pos2(full.min.x + 8.0, full.max.y - 36.0), pos2(full.max.x - 8.0, full.max.y - 4.0));
+            let plus_w = 32.0;
+            let n = self.tabs.len().max(1) as f32;
+            let base_w = ((strip.width() - plus_w - 6.0) / n - 4.0).clamp(96.0, 220.0);
+            // widths animate in on open and out on close; x positions glide on reorder
+            let mut x = strip.min.x;
+            let mut slots = vec![];
+            for t in &self.tabs {
+                let appear = theme::ease_out(((now - t.opened) / 0.25) as f32);
+                let gone = t.closing.map(|c| theme::ease_out(((now - c) / 0.22) as f32)).unwrap_or(0.0);
+                let w = base_w * appear * (1.0 - gone);
+                if appear < 1.0 || gone > 0.0 {
+                    ctx.request_repaint();
+                }
+                slots.push((t.id, x, w, (1.0 - gone) * appear));
+                x += w + 4.0 * appear * (1.0 - gone);
+            }
+            let mut clicked = None;
+            let mut close = None;
+            let mut menu = None;
+            let drag_id = self.tab_drag.map(|d| d.0);
+            for (k, &(id, tx, w, alpha)) in slots.iter().enumerate() {
+                if w < 2.0 {
+                    continue;
+                }
+                let gx = theme::anim(ctx, Id::new(("tab_x", id)), tx, 0.25, theme::ease_out);
+                let gx = if drag_id == Some(id) { tx } else { gx };
+                let mut r = Rect::from_min_size(pos2(gx, strip.min.y), vec2(w, strip.height()));
+                if let (Some((did, off)), Some(p)) = (self.tab_drag, ctx.input(|i| i.pointer.hover_pos())) {
+                    if did == id {
+                        r = r.translate(vec2(p.x - off - r.min.x, 0.0));
+                    }
+                }
+                let resp = ui.interact(r, Id::new(("tab", id)), Sense::click_and_drag());
+                let active = k == self.active;
+                let at = theme::anim(ctx, Id::new(("tab_a", id)), if active { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                let hv = theme::anim(ctx, Id::new(("tab_h", id)), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                let mut p = ui.painter().clone();
+                p.multiply_opacity(alpha);
+                if at > 0.01 {
+                    p.add(egui::epaint::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha((40.0 * at) as u8) }.as_shape(r, 9));
+                }
+                let bg = theme::lerp_c(theme::lerp_c(Color32::TRANSPARENT, pal.hover, hv), pal.raise, at);
+                p.rect(r, 9.0, bg, Stroke::new(1.0, pal.line2.gamma_multiply(at)), StrokeKind::Inside);
+                // close button (and the unsaved dot, which it replaces on hover)
+                let cr = Rect::from_center_size(pos2(r.max.x - 15.0, r.center().y), vec2(20.0, 20.0));
+                let cresp = ui.interact(cr, Id::new(("tab_x_btn", id)), Sense::click());
+                let ch = theme::anim(ctx, Id::new(("tab_xh", id)), if cresp.hovered() { 1.0 } else { 0.0 }, 0.12, theme::ease_out);
+                let dirty = self.tab_dirty(k);
+                let show_x = theme::anim(ctx, Id::new(("tab_xs", id)), if resp.hovered() || cresp.hovered() || (active && !dirty) { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                // name
+                let name = self.tab_name(k);
+                let fc = theme::lerp_c(pal.mute, pal.ink, at.max(hv * 0.6));
+                let font = if active { FontId::new(12.5, FontFamily::Name("medium".into())) } else { FontId::proportional(12.5) };
+                let text_r = Rect::from_min_max(pos2(r.min.x + 12.0, r.min.y), pos2(r.max.x - 30.0, r.max.y));
+                let g = p.layout_no_wrap(name.clone(), font, fc);
+                let tp = p.with_clip_rect(text_r.intersect(p.clip_rect()));
+                tp.galley(pos2(text_r.min.x, r.center().y - g.size().y / 2.0), g.clone(), fc);
+                if g.size().x > text_r.width() {
+                    // fade the cut-off end of a long name
+                    let fade = Rect::from_min_max(pos2(text_r.max.x - 18.0, r.min.y + 1.0), pos2(text_r.max.x, r.max.y - 1.0));
+                    let mut mesh = egui::epaint::Mesh::default();
+                    mesh.colored_vertex(fade.left_top(), Color32::TRANSPARENT);
+                    mesh.colored_vertex(fade.right_top(), bg);
+                    mesh.colored_vertex(fade.right_bottom(), bg);
+                    mesh.colored_vertex(fade.left_bottom(), Color32::TRANSPARENT);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    p.add(mesh);
+                }
+                if dirty && show_x < 0.99 {
+                    p.circle_filled(cr.center(), 3.5, pal.acc.gamma_multiply(1.0 - show_x));
+                }
+                if show_x > 0.01 {
+                    p.rect_filled(cr, 6.0, theme::lerp_c(Color32::TRANSPARENT, pal.press, ch).gamma_multiply(show_x));
+                    theme::icon_t(&p, cr, Ic::Close, fc.gamma_multiply(show_x), 0.75, 0.0);
+                }
+                if cresp.clicked() {
+                    close = Some(k);
+                } else if resp.clicked() {
+                    clicked = Some(k);
+                }
+                if resp.middle_clicked() {
+                    close = Some(k);
+                }
+                if resp.secondary_clicked() {
+                    menu = Some((k, resp.interact_pointer_pos().unwrap_or(r.center_bottom())));
+                }
+                if resp.drag_started() && self.tabs[k].closing.is_none() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        self.tab_drag = Some((id, p.x - r.min.x));
+                    }
+                }
+            }
+            // reorder while dragging: move the tab to where the pointer is
+            if let (Some((did, _)), Some(p)) = (self.tab_drag, ctx.input(|i| i.pointer.hover_pos())) {
+                if let Some(from) = self.tab_index(did) {
+                    let to = slots.iter().position(|s| p.x < s.1 + s.2 / 2.0).unwrap_or(slots.len()).min(self.tabs.len() - 1);
+                    let to = if to > from { to - 1 } else { to };
+                    if to != from && self.tabs.get(to).map(|t| t.closing.is_none()).unwrap_or(false) {
+                        let t = self.tabs.remove(from);
+                        self.tabs.insert(to, t);
+                        // keep the same document active
+                        if self.active == from {
+                            self.active = to;
+                        } else if from < self.active && to >= self.active {
+                            self.active -= 1;
+                        } else if from > self.active && to <= self.active {
+                            self.active += 1;
+                        }
+                    }
+                }
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+                ctx.request_repaint();
+            }
+            if ctx.input(|i| i.pointer.primary_released()) {
+                self.tab_drag = None;
+            }
+            // new tab
+            let pr = Rect::from_min_size(pos2(x + 2.0, strip.min.y + 1.0), vec2(30.0, 30.0));
+            let clicked_plus = ui.scope_builder(UiBuilder::new().max_rect(pr), |ui| ibtn_sized(ui, pal, Ic::Plus, "Open in a new tab (Ctrl T)", true, false, 30.0).clicked()).inner;
+            if clicked_plus {
+                self.open_new_tab_dialog();
+            }
+            if let Some(k) = clicked {
+                self.switch_tab(k);
+            }
+            if let Some(k) = close {
+                self.request_close_tab(ctx, k);
+            }
+            if let Some((k, at)) = menu {
+                let id = self.tabs[k].id;
+                let has_file = (if k == self.active { &self.paths } else { &self.tabs[k].doc.paths }).first().is_some();
+                let items = vec![
+                    item("Close tab", "Ctrl W", Act::CloseTab(id)),
+                    MenuItem { disabled: live < 2, ..item("Close other tabs", "", Act::CloseOthers(id)) },
+                    sep(),
+                    MenuItem { disabled: !has_file || self.tab_dirty(k), ..item("Move to new window", "", Act::TabToWindow(id)) },
+                ];
+                self.menu = Some(Menu { at, items, t0: now });
+            }
+        });
+    }
+
+    /// Ctrl+T / the + button: pick PDFs to open in new tabs.
+    fn open_new_tab_dialog(&mut self) {
+        if let Some(files) = rfd::FileDialog::new().add_filter("PDF", &["pdf", "PDF"]).set_title("Open PDF").pick_files() {
+            self.open_docs(files);
+        }
     }
 
     // ------------------------------------------------------------ sidebar
@@ -699,6 +1005,39 @@ impl App {
 
     fn run_act(&mut self, ctx: &Context, a: Act) {
         match a {
+            Act::CloseTab(id) => {
+                if let Some(i) = self.tab_index(id) {
+                    self.request_close_tab(ctx, i);
+                }
+            }
+            Act::CloseOthers(id) => {
+                let others: Vec<u64> = self.tabs.iter().filter(|t| t.id != id && t.closing.is_none()).map(|t| t.id).collect();
+                if let Some(i) = self.tab_index(id) {
+                    self.switch_tab(i);
+                }
+                let mut kept = 0;
+                for o in others {
+                    if let Some(i) = self.tab_index(o) {
+                        if self.tab_dirty(i) {
+                            kept += 1;
+                        } else {
+                            self.close_tab(ctx, i);
+                        }
+                    }
+                }
+                if kept > 0 {
+                    self.toast(ctx, format!("Kept {kept} tab{} with unexported changes", if kept > 1 { "s" } else { "" }));
+                }
+            }
+            Act::TabToWindow(id) => {
+                if let Some(i) = self.tab_index(id) {
+                    let p = if i == self.active { self.paths.clone() } else { self.tabs[i].doc.paths.clone() };
+                    if let Some(first) = p.first() {
+                        self.spawn_windows(std::slice::from_ref(first));
+                        self.close_tab(ctx, i);
+                    }
+                }
+            }
             Act::RotL => self.rotate(270),
             Act::RotR => self.rotate(90),
             Act::Dup => self.duplicate_pages(),
@@ -2369,6 +2708,15 @@ impl App {
         match answer {
             Some(true) => match c.action {
                 Pending::Open(paths) => self.open_paths(paths, None, true, false),
+                Pending::CloseTab(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.close_tab(ctx, i);
+                    }
+                }
+                Pending::CloseWindow => {
+                    self.closing_window = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
             },
             Some(false) => {}
             None => self.confirm = Some(c),
@@ -2386,7 +2734,7 @@ impl App {
         if over_side && !self.pages.is_empty() {
             self.open_paths(dropped, Some(self.cur + 1), false, false);
         } else {
-            self.open_paths(dropped, None, true, true);
+            self.open_docs(dropped);
         }
     }
 
@@ -2396,6 +2744,30 @@ impl App {
         let cmd_shift = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, k));
         if cmd(Key::O) {
             self.open_dialog(None);
+        }
+        if cmd(Key::T) {
+            self.open_new_tab_dialog();
+        }
+        if cmd(Key::W) {
+            let a = self.active;
+            self.request_close_tab(ctx, a);
+        }
+        let live: Vec<usize> = (0..self.tabs.len()).filter(|&k| self.tabs[k].closing.is_none()).collect();
+        if live.len() > 1 {
+            let pos = live.iter().position(|&k| k == self.active).unwrap_or(0);
+            if let Some(back) = self.tab_cycle.take() {
+                self.switch_tab(live[if back { (pos + live.len() - 1) % live.len() } else { (pos + 1) % live.len() }]);
+            }
+            for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8].iter().enumerate() {
+                if cmd(*key) {
+                    if let Some(&k) = live.get(n) {
+                        self.switch_tab(k);
+                    }
+                }
+            }
+            if cmd(Key::Num9) {
+                self.switch_tab(*live.last().unwrap());
+            }
         }
         if self.pages.is_empty() {
             return;
@@ -2721,16 +3093,20 @@ fn tooltip_overlay(ctx: &Context, pal: &Pal) {
     let mut st = ctx.data_mut(|d| d.get_temp::<TipState>(Id::new("tip_state"))).unwrap_or_default();
     let pressed = ctx.input(|i| i.pointer.any_pressed());
     let save = |st: TipState| ctx.data_mut(|d| d.insert_temp(Id::new("tip_state"), st));
+    // any click hides the tooltip until the pointer moves on to something else
+    if pressed {
+        st.blocked = req.as_ref().map(|r| r.id).or(st.id).or(st.blocked);
+    }
     let Some(req) = req else {
-        if st.id.is_some() {
-            st.id = None;
+        st.id = None;
+        if !ctx.input(|i| i.pointer.any_down()) {
+            st.blocked = None;
         }
-        st.blocked = None;
         save(st);
         return;
     };
-    if pressed {
-        st.blocked = Some(req.id);
+    if st.blocked.is_some() && st.blocked != Some(req.id) {
+        st.blocked = None;
     }
     if st.blocked == Some(req.id) {
         st.id = None;

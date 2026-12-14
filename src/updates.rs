@@ -18,7 +18,19 @@ pub fn spawn_check(tx: Sender<UpdMsg>, wake: impl Fn() + Send + Sync + 'static) 
     let Some(url) = update_url() else { return };
     std::thread::spawn(move || {
         let Ok(um) = UpdateManager::new(HttpSource::new(url), None, None) else { return }; // not installed (dev build)
-        let Ok(UpdateCheck::UpdateAvailable(info)) = um.check_for_updates() else { return };
+        let info = match um.check_for_updates() {
+            Ok(UpdateCheck::UpdateAvailable(info)) => info,
+            Ok(_) => {
+                let _ = tx.send(UpdMsg::UpToDate);
+                wake();
+                return;
+            }
+            Err(_) => {
+                let _ = tx.send(UpdMsg::Failed);
+                wake();
+                return;
+            }
+        };
         let v = info.TargetFullRelease.Version.clone();
         let _ = tx.send(UpdMsg::Found(v.clone()));
         wake();
@@ -44,8 +56,15 @@ pub fn spawn_check(tx: Sender<UpdMsg>, wake: impl Fn() + Send + Sync + 'static) 
     });
 }
 
-pub fn restart_into_update() {
+/// Installs the downloaded update and restarts Previ with the same files open.
+pub fn restart_into_update(files: Vec<std::path::PathBuf>) {
     if let Some((um, info)) = READY.lock().unwrap().take() {
-        let _ = um.apply_updates_and_restart(&info);
+        let args: Vec<String> = files.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        let _ = um.apply_updates_and_restart_with_args(&info, args);
     }
+}
+
+/// Checks again on request (from Settings).
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }

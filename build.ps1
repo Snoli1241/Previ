@@ -26,6 +26,7 @@ if (-not (Test-Path $dll)) {
     Copy-Item "$tmp\bin\pdfium.dll" $dll
 }
 
+Copy-Item assets\pdf-file.ico "$out\pdf-file.ico" -Force
 Write-Host "Building Previ ($profile)..."
 if ($Debug) { cargo build } else { cargo build --release }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

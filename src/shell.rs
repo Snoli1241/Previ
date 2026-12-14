@@ -11,8 +11,15 @@ pub fn register() {
     let r = (|| -> std::io::Result<()> {
         let (prog, _) = hkcu.create_subkey(r"Software\Classes\Previ.PDF")?;
         prog.set_value("", &"PDF Document")?;
+        // PDFs that open with Previ show a page with the Previ logo (pdf-file.ico ships next to
+        // previ.exe); fall back to the app icon if it's missing
+        let file_icon = std::path::Path::new(&exe).with_file_name("pdf-file.ico");
         let (icon, _) = prog.create_subkey("DefaultIcon")?;
-        icon.set_value("", &format!("\"{exe}\",0"))?;
+        if file_icon.exists() {
+            icon.set_value("", &format!("{},0", file_icon.display()))?;
+        } else {
+            icon.set_value("", &format!("\"{exe}\",0"))?;
+        }
         let (cmd, _) = prog.create_subkey(r"shell\open\command")?;
         cmd.set_value("", &format!("\"{exe}\" \"%1\""))?;
         let (ext, _) = hkcu.create_subkey(r"Software\Classes\.pdf\OpenWithProgids")?;
@@ -35,6 +42,19 @@ pub fn register() {
         Ok(())
     })();
     let _ = r;
+    refresh_icons();
+}
+
+/// Tells Explorer that file associations changed, so new icons show without a restart.
+#[cfg(windows)]
+fn refresh_icons() {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(event: i32, flags: u32, item1: *const std::ffi::c_void, item2: *const std::ffi::c_void);
+    }
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    // SAFETY: documented call with no items
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, 0, std::ptr::null(), std::ptr::null()) };
 }
 
 #[cfg(windows)]
@@ -51,6 +71,7 @@ pub fn unregister() {
     if let Ok(k) = hkcu.open_subkey_with_flags(r"Software\Classes\.pdf\OpenWithProgids", winreg::enums::KEY_WRITE) {
         let _ = k.delete_value("Previ.PDF");
     }
+    refresh_icons();
 }
 
 /// True when Windows opens .pdf files with Previ.
@@ -106,3 +127,18 @@ pub fn set_flag(name: &str) {
 pub fn register() {}
 #[cfg(not(windows))]
 pub fn unregister() {}
+
+/// Reads a saved setting (settings.txt in Previ's settings folder, one `key=value` per line).
+pub fn setting(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir()?.join("settings.txt")).ok()?;
+    text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+}
+
+pub fn set_setting(key: &str, value: &str) {
+    let Some(dir) = config_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("settings.txt");
+    let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter(|l| l.split_once('=').map(|(k, _)| k.trim() != key).unwrap_or(true)).map(String::from).collect();
+    lines.push(format!("{key}={value}"));
+    let _ = std::fs::write(path, lines.join("\n") + "\n");
+}

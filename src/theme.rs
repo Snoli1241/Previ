@@ -167,6 +167,7 @@ pub enum Ic {
     Close,
     Up,
     Down,
+    Settings,
 }
 
 /// Draws a 16×16 line icon centred in `r`.
@@ -180,6 +181,7 @@ pub fn icon_t(p: &Painter, r: Rect, ic: Ic, c: Color32, scale: f32, angle: f32) 
     let rot = emath::Rot2::from_angle(angle);
     let q = move |x: f32, y: f32| ctr + rot * (vec2(x - 8.0, y - 8.0) * scale);
     let s = Stroke::new(1.5, c);
+    let c_col = c;
     let line = |pts: &[Pos2]| {
         p.add(egui::Shape::line(pts.to_vec(), s));
     };
@@ -187,6 +189,18 @@ pub fn icon_t(p: &Painter, r: Rect, ic: Ic, c: Color32, scale: f32, angle: f32) 
         p.rect_stroke(Rect::from_two_pos(a, b), rad, s, egui::StrokeKind::Middle);
     };
     match ic {
+        Ic::Settings => {
+            // a gear: ring, hub and eight teeth
+            let c = q(8.0, 8.0);
+            let r = (q(13.0, 8.0) - c).length();
+            p.circle_stroke(c, r, s);
+            p.circle_stroke(c, r * 0.42, s);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([c + d * r, c + d * (r + 1.9 * (q(9.0, 8.0) - q(8.0, 8.0)).length())], Stroke::new(2.0, c_col));
+            }
+        }
         Ic::Sidebar => {
             rrect(q(1.75, 2.75), q(14.25, 13.25), 2.2);
             line(&[q(6.0, 2.75), q(6.0, 13.25)]);

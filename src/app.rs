@@ -128,6 +128,8 @@ struct ExportDlg {
 
 enum Pending {
     Open(Vec<PathBuf>),
+    CloseTab(u64),
+    CloseWindow,
 }
 
 struct Confirm {
@@ -138,6 +140,9 @@ struct Confirm {
 }
 
 struct OpenGroup {
+    /// the tab this opens into
+    tab: u64,
+    paths: Vec<PathBuf>,
     replace: bool,
     at: Option<usize>,
     ids: Vec<u64>,
@@ -161,6 +166,9 @@ enum Act {
     Front(u64, u64),
     DelMark(u64, u64),
     Paste(u64),
+    CloseTab(u64),
+    CloseOthers(u64),
+    TabToWindow(u64),
 }
 
 struct MenuItem {
@@ -192,12 +200,80 @@ enum AskDefault {
     Done,
 }
 
+/// What the updater is doing, shown in Settings.
+#[derive(Clone, PartialEq)]
+enum UpdStatus {
+    Checking,
+    UpToDate,
+    Downloading(f32),
+    Ready(String),
+    Failed,
+    DevBuild,
+}
+
 pub enum UpdMsg {
+    UpToDate,
     /// a newer version exists and is downloading
     Found(String),
     Progress(f32),
     Ready(String),
     Failed,
+}
+
+/// Everything that belongs to one open document. The active tab's state lives directly in
+/// `App`; the others wait here and are swapped in when you switch tabs.
+#[derive(Default)]
+struct DocTab {
+    sources: HashMap<usize, SrcMeta>,
+    pages: Vec<Page>,
+    name: String,
+    paths: Vec<PathBuf>,
+    undo: Vec<Vec<Page>>,
+    redo: Vec<Vec<Page>>,
+    zoom: f32,
+    fit: Option<Fit>,
+    scroll: Vec2,
+    settle_t: f64,
+    level: u32,
+    prev_level: u32,
+    cur: usize,
+    side_reveal: Option<usize>,
+    edit: bool,
+    sel: BTreeSet<u64>,
+    sel_anchor: Option<u64>,
+    mark_sel: Option<(u64, u64)>,
+    find: Find,
+    index: HashMap<(usize, usize), Vec<char>>,
+    indexing: HashSet<(usize, usize)>,
+    chars: HashMap<(usize, usize), Vec<[f32; 4]>>,
+    chars_req: HashSet<(usize, usize)>,
+    page_input: String,
+    seen: HashMap<u64, f64>,
+    page_seen: HashMap<u64, f64>,
+    thumb_pos: HashMap<u64, (f32, f32, f64)>,
+    spins: HashMap<u64, (u16, f32, f64)>,
+    doc_t0: f64,
+}
+
+impl DocTab {
+    fn empty() -> Self {
+        DocTab { zoom: 1.0, fit: Some(Fit::Page), page_input: "1".into(), doc_t0: -10.0, ..Default::default() }
+    }
+}
+
+struct TabMeta {
+    id: u64,
+    /// the tab's document while it isn't the active one
+    doc: DocTab,
+    /// when it opened / started closing, for the tab strip's animations
+    opened: f64,
+    closing: Option<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum OpenIn {
+    Tabs,
+    Windows,
 }
 
 pub struct App {
@@ -288,10 +364,22 @@ pub struct App {
     upd_restart_at: Option<f64>,
     select_page_input: bool,
     doc_t0: f64,
+    paths: Vec<PathBuf>,
+    tabs: Vec<TabMeta>,
+    active: usize,
+    tab_seq: u64,
+    open_in: OpenIn,
+    settings_open: Option<f64>,
+    tab_drag: Option<(u64, f32)>,
+    closing_window: bool,
+    inbox: Option<Receiver<Vec<PathBuf>>>,
+    upd_status: UpdStatus,
+    gear_rect: Rect,
+    tab_cycle: Option<bool>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>, upd_rx: Option<Receiver<UpdMsg>>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>, upd_rx: Option<Receiver<UpdMsg>>, inbox: Option<Receiver<Vec<PathBuf>>>) -> Self {
         theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let (eng, fatal) = match Engine::start(move || ctx.request_repaint()) {
@@ -380,12 +468,197 @@ impl App {
             ask_never: false,
             upd_restart_at: None,
             select_page_input: false,
+            paths: vec![],
+            tabs: vec![TabMeta { id: 1, doc: DocTab::default(), opened: -10.0, closing: None }],
+            active: 0,
+            tab_seq: 1,
+            open_in: if crate::shell::setting("open_in").as_deref() == Some("windows") { OpenIn::Windows } else { OpenIn::Tabs },
+            settings_open: None,
+            tab_drag: None,
+            closing_window: false,
+            inbox,
+            gear_rect: Rect::NOTHING,
+            tab_cycle: None,
+            upd_status: if crate::updates::update_url().is_some() { UpdStatus::Checking } else { UpdStatus::DevBuild },
             doc_t0: -10.0,
         };
         if !files.is_empty() {
-            app.open_paths(files, None, true, false);
+            app.open_docs(files);
         }
         app
+    }
+
+    // ------------------------------------------------------------ tabs
+
+    /// Exchanges the active document's state with `d`.
+    fn swap_doc(&mut self, d: &mut DocTab) {
+        use std::mem::swap;
+        swap(&mut self.sources, &mut d.sources);
+        swap(&mut self.pages, &mut d.pages);
+        swap(&mut self.name, &mut d.name);
+        swap(&mut self.paths, &mut d.paths);
+        swap(&mut self.undo, &mut d.undo);
+        swap(&mut self.redo, &mut d.redo);
+        swap(&mut self.zoom, &mut d.zoom);
+        swap(&mut self.fit, &mut d.fit);
+        swap(&mut self.scroll, &mut d.scroll);
+        swap(&mut self.settle_t, &mut d.settle_t);
+        swap(&mut self.level, &mut d.level);
+        swap(&mut self.prev_level, &mut d.prev_level);
+        swap(&mut self.cur, &mut d.cur);
+        swap(&mut self.side_reveal, &mut d.side_reveal);
+        swap(&mut self.edit, &mut d.edit);
+        swap(&mut self.sel, &mut d.sel);
+        swap(&mut self.sel_anchor, &mut d.sel_anchor);
+        swap(&mut self.mark_sel, &mut d.mark_sel);
+        swap(&mut self.find, &mut d.find);
+        swap(&mut self.index, &mut d.index);
+        swap(&mut self.indexing, &mut d.indexing);
+        swap(&mut self.chars, &mut d.chars);
+        swap(&mut self.chars_req, &mut d.chars_req);
+        swap(&mut self.page_input, &mut d.page_input);
+        swap(&mut self.seen, &mut d.seen);
+        swap(&mut self.page_seen, &mut d.page_seen);
+        swap(&mut self.thumb_pos, &mut d.thumb_pos);
+        swap(&mut self.spins, &mut d.spins);
+        swap(&mut self.doc_t0, &mut d.doc_t0);
+    }
+    /// Leaves the active document in a clean state before it's put away.
+    fn settle_active(&mut self) {
+        self.commit_text();
+        self.editing = None;
+        self.drag = Drag::None;
+        self.menu = None;
+        self.deleting = None;
+        if let Some(a) = self.anim.take() {
+            self.zoom = a.to;
+        }
+        self.visible.clear();
+    }
+    fn switch_tab(&mut self, i: usize) {
+        if i == self.active || i >= self.tabs.len() || self.tabs[i].closing.is_some() {
+            return;
+        }
+        self.settle_active();
+        let mut d = std::mem::take(&mut self.tabs[self.active].doc);
+        self.swap_doc(&mut d);
+        self.tabs[self.active].doc = d;
+        let mut d = std::mem::take(&mut self.tabs[i].doc);
+        self.swap_doc(&mut d);
+        self.tabs[i].doc = d;
+        self.active = i;
+        self.title.clear();
+    }
+    /// Opens an empty tab next to the current one and makes it active.
+    fn new_tab(&mut self) {
+        self.tab_seq += 1;
+        let t = TabMeta { id: self.tab_seq, doc: DocTab::empty(), opened: self.now, closing: None };
+        let at = self.active + 1;
+        self.tabs.insert(at, t);
+        // the new tab's slot holds an empty document; switch_tab swaps it in
+        self.switch_tab_raw(at);
+    }
+    fn switch_tab_raw(&mut self, i: usize) {
+        // like switch_tab, for a tab index that was just shifted by an insert
+        self.settle_active();
+        let cur = if i <= self.active { self.active + 1 } else { self.active };
+        let mut d = std::mem::take(&mut self.tabs[cur].doc);
+        self.swap_doc(&mut d);
+        self.tabs[cur].doc = d;
+        let mut d = std::mem::take(&mut self.tabs[i].doc);
+        self.swap_doc(&mut d);
+        self.tabs[i].doc = d;
+        self.active = i;
+        self.title.clear();
+    }
+    fn tab_dirty(&self, i: usize) -> bool {
+        if i == self.active {
+            !self.undo.is_empty()
+        } else {
+            !self.tabs[i].doc.undo.is_empty()
+        }
+    }
+    fn tab_name(&self, i: usize) -> String {
+        let n = if i == self.active { &self.name } else { &self.tabs[i].doc.name };
+        if n.is_empty() {
+            "New tab".into()
+        } else {
+            n.clone()
+        }
+    }
+    fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+    /// Asks before closing a tab with unexported changes.
+    fn request_close_tab(&mut self, ctx: &Context, i: usize) {
+        if self.tab_dirty(i) {
+            let name = self.tab_name(i);
+            self.confirm = Some(Confirm { title: format!("Close {name}?"), text: "Your changes haven't been exported and will be lost.".into(), ok: "Close without exporting".into(), action: Pending::CloseTab(self.tabs[i].id) });
+            return;
+        }
+        self.close_tab(ctx, i);
+    }
+    fn close_tab(&mut self, ctx: &Context, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        // the last tab just empties, back to the start screen
+        if self.tabs.iter().filter(|t| t.closing.is_none()).count() <= 1 {
+            if i == self.active {
+                self.reset_doc();
+            }
+            return;
+        }
+        if i == self.active {
+            // move to a neighbour first
+            let next = (i + 1..self.tabs.len()).chain((0..i).rev()).find(|k| self.tabs[*k].closing.is_none()).unwrap();
+            self.switch_tab(next);
+        }
+        let srcs: Vec<usize> = self.tabs[i].doc.sources.keys().copied().collect();
+        for s in srcs {
+            self.eng.send(Req::Close { src: s });
+        }
+        self.tabs[i].doc = DocTab::default();
+        self.tabs[i].closing = Some(ctx.input(|t| t.time));
+        ctx.request_repaint();
+    }
+    /// Drops tabs whose closing animation has finished.
+    fn reap_tabs(&mut self) {
+        let now = self.now;
+        let mut k = 0;
+        while k < self.tabs.len() {
+            if self.tabs[k].closing.map(|t| now - t > 0.22).unwrap_or(false) && k != self.active {
+                self.tabs.remove(k);
+                if self.active > k {
+                    self.active -= 1;
+                }
+            } else {
+                k += 1;
+            }
+        }
+    }
+    fn any_dirty(&self) -> bool {
+        (0..self.tabs.len()).any(|i| self.tabs[i].closing.is_none() && self.tab_dirty(i))
+    }
+    /// The files open in every tab, for reopening them after an update restart.
+    fn open_files(&self) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.closing.is_some() {
+                continue;
+            }
+            let p = if i == self.active { &self.paths } else { &t.doc.paths };
+            out.extend(p.iter().take(1).cloned());
+        }
+        out
+    }
+    /// Opens files in a separate Previ window each.
+    fn spawn_windows(&self, paths: &[PathBuf]) {
+        if let Ok(exe) = std::env::current_exe() {
+            for p in paths {
+                let _ = std::process::Command::new(&exe).arg("--new-window").arg(p).spawn();
+            }
+        }
     }
 
     fn id(&mut self) -> u64 {
@@ -597,8 +870,37 @@ impl App {
     // ------------------------------------------------------------ documents
 
     fn open_dialog(&mut self, at: Option<usize>) {
-        if let Some(files) = rfd::FileDialog::new().add_filter("PDF", &["pdf", "PDF"]).set_title("Open PDF").pick_files() {
-            self.open_paths(files, at, at.is_none(), true);
+        if let Some(files) = rfd::FileDialog::new().add_filter("PDF", &["pdf", "PDF"]).set_title(if at.is_some() { "Insert PDF" } else { "Open PDF" }).pick_files() {
+            match at {
+                Some(_) => self.open_paths(files, at, false, false),
+                None => self.open_docs(files),
+            }
+        }
+    }
+    /// True when the active tab shows nothing and nothing is loading into it.
+    fn active_empty(&self) -> bool {
+        let id = self.tabs[self.active].id;
+        self.pages.is_empty() && !self.groups.iter().any(|g| g.tab == id)
+    }
+    /// Opens each PDF as its own document: in a new tab (or the current one, if it's empty),
+    /// or in a new window when the "open in windows" setting is on.
+    pub fn open_docs(&mut self, paths: Vec<PathBuf>) {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false)).collect();
+        for (k, p) in paths.into_iter().enumerate() {
+            // already open? just show it
+            if let Some(i) = (0..self.tabs.len()).find(|&i| self.tabs[i].closing.is_none() && (if i == self.active { &self.paths } else { &self.tabs[i].doc.paths }).first() == Some(&p)) {
+                self.switch_tab(i);
+                continue;
+            }
+            if !self.active_empty() {
+                if self.open_in == OpenIn::Windows {
+                    self.spawn_windows(&[p]);
+                    continue;
+                }
+                self.new_tab();
+            }
+            let _ = k;
+            self.open_paths(vec![p], None, true, false);
         }
     }
     fn open_paths(&mut self, paths: Vec<PathBuf>, at: Option<usize>, replace: bool, ask: bool) {
@@ -616,7 +918,7 @@ impl App {
             });
             return;
         }
-        let mut g = OpenGroup { replace, at, ids: vec![], names: vec![], got: HashMap::new() };
+        let mut g = OpenGroup { tab: self.tabs[self.active].id, paths: paths.clone(), replace, at, ids: vec![], names: vec![], got: HashMap::new() };
         for p in paths {
             match std::fs::read(&p) {
                 Ok(bytes) => {
@@ -638,11 +940,13 @@ impl App {
         for s in self.sources.keys() {
             self.eng.send(Req::Close { src: *s });
         }
-        self.eng.clear_index();
+        // only this document: other tabs keep their files, caches and search index
         self.sources.clear();
         self.pages.clear();
-        self.tiles.clear();
-        self.thumbs.clear();
+        self.name.clear();
+        self.paths.clear();
+        self.chars.clear();
+        self.chars_req.clear();
         self.index.clear();
         self.indexing.clear();
         self.seen.clear();
@@ -662,6 +966,16 @@ impl App {
         self.tool = Tool::Select;
     }
     fn finish_group(&mut self, ctx: &Context, mut g: OpenGroup) {
+        // the document lands in the tab it was opened for
+        match self.tab_index(g.tab) {
+            Some(i) if self.tabs[i].closing.is_none() => self.switch_tab(i),
+            _ => {
+                for r in g.got.values().flatten() {
+                    self.eng.send(Req::Close { src: r.src });
+                }
+                return;
+            }
+        }
         let mut added = vec![];
         let mut first_name = None;
         let mut errors = vec![];
@@ -700,6 +1014,7 @@ impl App {
         self.pages.splice(at..at, added);
         if fresh {
             self.name = first_name.unwrap_or_default();
+            self.paths = g.paths.clone();
             self.cur = 0;
             self.scroll = Vec2::ZERO;
             self.fit = Some(Fit::Page);
@@ -872,12 +1187,15 @@ impl App {
         let Some(path) = std::env::var_os("PREVI_STATE") else { return };
         let pages: Vec<String> = self.pages.iter().map(|p| format!("{}:{}:r{}:m{}{}", p.id, p.src.map(|s| s.1.to_string()).unwrap_or("blank".into()), p.rot, p.marks.len(), p.marks.iter().map(|m| match m { Mark::Text { text, .. } => format!("[T:{text}]"), Mark::Ink { .. } => "[I]".into(), Mark::Highlight { .. } => "[H]".into(), Mark::Redact { .. } => "[R]".into() }).collect::<String>())).collect();
         let s = format!(
-            "cur={}\ninput={}\nzoom={:.3}\nfit={}\nscroll={:.0},{:.0}\nedit={}\ntool={:?}\nsel={:?}\nmark_sel={:?}\nediting={}\nsidebar={}\nfind_open={}\nhits={}\nhit_cur={}\nmenu={}\nexport={}\nundo={}\nredo={}\ncolor={:?}\nsize={}\npages={}\nn={}\nclip={}\n",
+            "cur={}\ninput={}\nzoom={:.3}\nfit={}\nscroll={:.0},{:.0}\nedit={}\ntool={:?}\nsel={:?}\nmark_sel={:?}\nediting={}\nsidebar={}\nfind_open={}\nhits={}\nhit_cur={}\nmenu={}\nexport={}\nundo={}\nredo={}\ncolor={:?}\nsize={}\npages={}\nn={}\nclip={}\ntabs={}\nactive={}\nnames={}\nconfirm={}\nsettings={}\nopen_in={}\n",
             self.cur, self.page_input, self.zoom, match self.fit { Some(Fit::Page) => "page", Some(Fit::Width) => "width", None => "none" }, self.scroll.x, self.scroll.y, self.edit, self.tool,
             self.sel.iter().filter_map(|id| self.pages.iter().position(|p| p.id == *id)).collect::<Vec<_>>(),
             self.mark_sel.map(|m| m.1), self.editing.is_some(), self.sidebar, self.find.open, self.find.hits.len(), self.find.cur,
             self.menu.as_ref().map(|m| m.items.iter().filter_map(|i| i.act.map(|_| i.label.clone())).collect::<Vec<_>>().join("|")).unwrap_or_default(),
-            self.export.is_some(), self.undo.len(), self.redo.len(), self.color, self.size, pages.join(" "), self.pages.len(), self.clip.is_some()
+            self.export.is_some(), self.undo.len(), self.redo.len(), self.color, self.size, pages.join(" "), self.pages.len(), self.clip.is_some(),
+            self.tabs.iter().filter(|t| t.closing.is_none()).count(), self.active,
+            (0..self.tabs.len()).filter(|&k| self.tabs[k].closing.is_none()).map(|k| self.tab_name(k)).collect::<Vec<_>>().join("|"),
+            self.confirm.as_ref().map(|c| c.title.clone()).unwrap_or_default(), self.settings_open.is_some(), if self.open_in == OpenIn::Tabs { "tabs" } else { "windows" }
         );
         let _ = std::fs::write(path, s);
     }
@@ -1189,34 +1507,41 @@ impl App {
             self.find.stale = true;
         }
         let msgs: Vec<UpdMsg> = self.upd_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
-        let idle = self.pages.is_empty() && self.groups.is_empty();
-        if self.upd_auto && !idle {
-            // a file was opened meanwhile: don't interrupt, offer the restart instead
+        let now = ctx.input(|i| i.time);
+        // an update found right after launch is installed straight away and your files reopen;
+        // only unexported edits make it wait (then the banner offers the restart)
+        let can_auto = !self.any_dirty() && (self.start_t < 0.0 || now - self.start_t < 30.0 || self.pages.is_empty());
+        if self.upd_auto && self.any_dirty() {
             self.upd_auto = false;
             self.busy = None;
         }
         for m in msgs {
             match m {
+                UpdMsg::UpToDate => self.upd_status = UpdStatus::UpToDate,
                 UpdMsg::Found(_) => {
-                    if idle {
+                    self.upd_status = UpdStatus::Downloading(0.0);
+                    if can_auto {
                         self.upd_auto = true;
                         self.busy = Some(("Updating Previ".into(), 0.0));
                     }
                 }
                 UpdMsg::Progress(f) => {
+                    self.upd_status = UpdStatus::Downloading(f);
                     if self.upd_auto {
                         self.busy = Some(("Updating Previ".into(), f.clamp(0.0, 1.0)));
                     }
                 }
                 UpdMsg::Ready(v) => {
-                    if self.upd_auto {
+                    self.upd_status = UpdStatus::Ready(v.clone());
+                    if self.upd_auto && !self.any_dirty() {
                         self.busy = Some(("Restarting".into(), 1.0));
-                        self.upd_restart_at = Some(ctx.input(|i| i.time) + 0.4);
+                        self.upd_restart_at = Some(now + 0.4);
                     } else {
                         self.update = Some(v);
                     }
                 }
                 UpdMsg::Failed => {
+                    self.upd_status = UpdStatus::Failed;
                     if self.upd_auto {
                         self.upd_auto = false;
                         self.busy = None;
@@ -1224,10 +1549,17 @@ impl App {
                 }
             }
         }
+        // files sent from Explorer to this running window
+        let incoming: Vec<Vec<PathBuf>> = self.inbox.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for paths in incoming {
+            self.open_docs(paths);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         if let Some(t) = self.upd_restart_at {
             if ctx.input(|i| i.time) >= t {
                 self.upd_restart_at = None;
-                crate::updates::restart_into_update();
+                crate::updates::restart_into_update(self.open_files());
             } else {
                 ctx.request_repaint();
             }

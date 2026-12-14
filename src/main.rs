@@ -15,7 +15,14 @@ fn main() -> eframe::Result<()> {
     }
     velo.run();
 
-    let files: Vec<PathBuf> = std::env::args().skip(1).filter(|a| a.to_lowercase().ends_with(".pdf")).map(PathBuf::from).filter(|p| p.is_file()).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let new_window = args.iter().any(|a| a == "--new-window");
+    let files: Vec<PathBuf> = args.iter().filter(|a| a.to_lowercase().ends_with(".pdf")).map(PathBuf::from).filter(|p| p.is_file()).collect();
+    let tabs = previ::shell::setting("open_in").as_deref() != Some("windows");
+    // opened from Explorer while Previ is already running: hand the files to that window
+    if tabs && !new_window && !files.is_empty() && previ::instance::forward(&files) {
+        return Ok(());
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut vp = egui::ViewportBuilder::default().with_title("Previ").with_inner_size([1200.0, 820.0]).with_min_inner_size([640.0, 420.0]).with_drag_and_drop(true);
     if let Some(i) = icon {
@@ -29,7 +36,10 @@ fn main() -> eframe::Result<()> {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
             updates::spawn_check(tx, move || ctx.request_repaint());
-            Ok(Box::new(App::new(cc, files, Some(rx))))
+            let (ftx, frx) = std::sync::mpsc::channel();
+            let ctx2 = cc.egui_ctx.clone();
+            previ::instance::listen(ftx, move || ctx2.request_repaint());
+            Ok(Box::new(App::new(cc, files, Some(rx), Some(frx))))
         }),
     )
 }

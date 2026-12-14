@@ -57,6 +57,7 @@ jobs:
           Copy-Item target/release/previ.exe publish/
           Copy-Item pdfium/bin/pdfium.dll publish/
           Copy-Item LICENSE publish/
+          Copy-Item assets/pdf-file.ico publish/
 
       - name: Package and publish
         if: steps.exists.outputs.skip != 'true'
