@@ -1,5 +1,5 @@
 //! Colours, fonts and the small vector icons used across the UI.
-use egui::{epaint::CubicBezierShape, pos2, vec2, Color32, Context, FontData, FontDefinitions, FontFamily, Painter, Pos2, Rect, Stroke, Theme, Visuals};
+use egui::{emath, epaint::CubicBezierShape, pos2, vec2, Color32, Context, FontData, FontDefinitions, FontFamily, Id, Painter, Pos2, Rect, Stroke, Theme, Vec2, Visuals};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -12,7 +12,10 @@ pub struct Pal {
     pub mute: Color32,
     pub faint: Color32,
     pub line: Color32,
+    pub line2: Color32,
     pub hover: Color32,
+    pub press: Color32,
+    pub acc2: Color32,
     pub acc: Color32,
     pub acc_soft: Color32,
     pub on_acc: Color32,
@@ -34,10 +37,13 @@ pub fn pal(ctx: &Context) -> Pal {
             ink: hex(0xece9f3),
             mute: hex(0x948ea3),
             faint: hex(0x5d576b),
-            line: Color32::from_white_alpha(22),
-            hover: Color32::from_white_alpha(14),
+            line: Color32::from_white_alpha(15),
+            line2: Color32::from_white_alpha(26),
+            hover: Color32::from_white_alpha(13),
+            press: Color32::from_white_alpha(23),
+            acc2: hex(0x9d82f8),
             acc: hex(0x8b6cf6),
-            acc_soft: Color32::from_rgba_unmultiplied(139, 108, 246, 46),
+            acc_soft: Color32::from_rgba_unmultiplied(139, 108, 246, 36),
             on_acc: hex(0x0d0b12),
             danger: hex(0xff6b72),
             dark: true,
@@ -51,10 +57,13 @@ pub fn pal(ctx: &Context) -> Pal {
             ink: hex(0x15121c),
             mute: hex(0x6c6778),
             faint: hex(0xa6a1b2),
-            line: Color32::from_rgba_unmultiplied(26, 15, 51, 26),
-            hover: Color32::from_rgba_unmultiplied(59, 29, 138, 16),
+            line: Color32::from_rgba_unmultiplied(26, 15, 51, 18),
+            line2: Color32::from_rgba_unmultiplied(26, 15, 51, 32),
+            hover: Color32::from_rgba_unmultiplied(59, 29, 138, 13),
+            press: Color32::from_rgba_unmultiplied(59, 29, 138, 23),
+            acc2: hex(0x3d1a99),
             acc: hex(0x4c22b8),
-            acc_soft: Color32::from_rgba_unmultiplied(76, 34, 184, 26),
+            acc_soft: Color32::from_rgba_unmultiplied(76, 34, 184, 18),
             on_acc: hex(0xffffff),
             danger: hex(0xd93d45),
             dark: false,
@@ -162,8 +171,14 @@ pub enum Ic {
 
 /// Draws a 16×16 line icon centred in `r`.
 pub fn icon(p: &Painter, r: Rect, ic: Ic, c: Color32) {
-    let o = r.center() - vec2(8.0, 8.0);
-    let q = |x: f32, y: f32| o + vec2(x, y);
+    icon_t(p, r, ic, c, 1.0, 0.0);
+}
+
+/// Like `icon`, scaled and rotated (radians) about its centre, for hover motion.
+pub fn icon_t(p: &Painter, r: Rect, ic: Ic, c: Color32, scale: f32, angle: f32) {
+    let ctr = r.center();
+    let rot = emath::Rot2::from_angle(angle);
+    let q = move |x: f32, y: f32| ctr + rot * (vec2(x - 8.0, y - 8.0) * scale);
     let s = Stroke::new(1.5, c);
     let line = |pts: &[Pos2]| {
         p.add(egui::Shape::line(pts.to_vec(), s));
@@ -272,4 +287,92 @@ pub fn lerp_c(a: Color32, b: Color32, t: f32) -> Color32 {
 
 pub fn pt(x: f32, y: f32) -> Pos2 {
     pos2(x, y)
+}
+
+/// CSS-style cubic-bezier easing.
+pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        return t;
+    }
+    let bx = |s: f32| 3.0 * (1.0 - s) * (1.0 - s) * s * x1 + 3.0 * (1.0 - s) * s * s * x2 + s * s * s;
+    let by = |s: f32| 3.0 * (1.0 - s) * (1.0 - s) * s * y1 + 3.0 * (1.0 - s) * s * s * y2 + s * s * s;
+    // solve x(s) = t by bisection (monotonic in x)
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bx(mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    by((lo + hi) / 2.0)
+}
+
+/// The smooth ease-out used for most motion.
+pub fn ease_out(t: f32) -> f32 {
+    bezier(0.2, 0.8, 0.2, 1.0, t)
+}
+
+/// A soft spring with a little overshoot, for things that pop or slide into place.
+pub fn spring(t: f32) -> f32 {
+    bezier(0.34, 1.4, 0.5, 1.0, t)
+}
+
+#[derive(Clone, Copy)]
+struct AnimState {
+    from: f32,
+    to: f32,
+    t0: f64,
+}
+
+/// Animates a value towards `target` over `dur` seconds along `curve`, and keeps repainting
+/// only while it is moving. Retargeting mid-way starts from the current value.
+pub fn anim(ctx: &Context, id: Id, target: f32, dur: f32, curve: fn(f32) -> f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let st = ctx.data_mut(|d| d.get_temp::<AnimState>(id));
+    let value_at = |s: AnimState| -> f32 {
+        let t = ((now - s.t0) as f32 / dur).clamp(0.0, 1.0);
+        s.from + (s.to - s.from) * curve(t)
+    };
+    let s = match st {
+        None => AnimState { from: target, to: target, t0: now - dur as f64 },
+        Some(s) if s.to != target => AnimState { from: value_at(s), to: target, t0: now },
+        Some(s) => s,
+    };
+    ctx.data_mut(|d| d.insert_temp(id, s));
+    if ((now - s.t0) as f32) < dur {
+        ctx.request_repaint();
+    }
+    value_at(s)
+}
+
+/// Like `anim`, but starts from `from` the first time it is called.
+pub fn anim_from(ctx: &Context, id: Id, from: f32, target: f32, dur: f32, curve: fn(f32) -> f32) -> f32 {
+    if ctx.data(|d| d.get_temp::<AnimState>(id)).is_none() {
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| d.insert_temp(id, AnimState { from, to: target, t0: now }));
+    }
+    anim(ctx, id, target, dur, curve)
+}
+
+/// A filled, rotated rounded rectangle (egui can't rotate rect shapes itself).
+pub fn rotated_rect(center: Pos2, size: Vec2, radius: f32, angle: f32) -> Vec<Pos2> {
+    let (hw, hh) = (size.x / 2.0, size.y / 2.0);
+    let r = radius.min(hw).min(hh);
+    let mut pts = vec![];
+    for (cx, cy, a0) in [(hw - r, -hh + r, -90.0f32), (hw - r, hh - r, 0.0), (-hw + r, hh - r, 90.0), (-hw + r, -hh + r, 180.0)] {
+        for k in 0..=5 {
+            let a = (a0 + k as f32 * 18.0).to_radians();
+            pts.push(vec2(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    let rot = emath::Rot2::from_angle(angle);
+    pts.into_iter().map(|p| center + rot * p).collect()
+}
+
+/// Forgets an animation, so the next `anim_from` starts over.
+pub fn anim_reset(ctx: &Context, id: Id) {
+    ctx.data_mut(|d| d.remove::<AnimState>(id));
 }

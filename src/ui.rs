@@ -3,6 +3,9 @@
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        if cfg!(debug_assertions) && std::env::var_os("PREVI_FRAMES").is_some() && self.frame % 30 == 0 {
+            eprintln!("frame {} t={:.2}", self.frame, ctx.input(|i| i.time));
+        }
         self.pump(ctx);
         let pal = theme::pal(ctx);
         self.drops(ctx);
@@ -19,20 +22,72 @@ impl eframe::App for App {
         self.confirm_dialog(ctx, &pal);
         self.renders(ctx);
         let title = if self.pages.is_empty() { "Previ".to_string() } else { format!("{} – Previ", self.name) };
-        ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
     }
 }
 
-/// A 32×32 icon button with a hover background and tooltip.
+thread_local! {
+    /// (vertical offset, opacity) applied to the buttons being drawn, for the bar's rise-in.
+    static RISE: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 1.0)) };
+}
+fn set_rise(v: (f32, f32)) {
+    RISE.with(|r| r.set(v));
+}
+fn rise() -> (f32, f32) {
+    RISE.with(|r| r.get())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    Plain,
+    Ghost,
+    Primary,
+}
+
+/// Hover / press / icon-pop state shared by all buttons: (hover 0..1, press scale, icon scale).
+fn btn_motion(ui: &Ui, resp: &Response, enabled: bool) -> (f32, f32, f32, bool) {
+    let ctx = ui.ctx();
+    let hov = enabled && resp.hovered();
+    let down = enabled && resp.is_pointer_button_down_on();
+    let h = theme::anim(ctx, resp.id.with("h"), if hov { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+    let press = theme::anim(ctx, resp.id.with("p"), if down { 0.96 } else { 1.0 }, 0.12, theme::ease_out);
+    let isc = theme::anim(ctx, resp.id.with("i"), if hov { 1.08 } else { 1.0 }, 0.25, theme::spring);
+    (h, press, isc, down)
+}
+
+/// An icon button (32×32 by default).
 fn ibtn(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool) -> Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
-    let t = ui.ctx().animate_bool_with_time(resp.id.with("h"), enabled && resp.hovered(), 0.12);
-    let bg = if on { pal.acc_soft } else { theme::lerp_c(Color32::TRANSPARENT, pal.hover, t) };
-    ui.painter().rect_filled(r, 8.0, bg);
-    let press = if resp.is_pointer_button_down_on() { 0.94 } else { 1.0 };
-    let c = if !enabled { pal.faint } else if on { pal.acc } else { pal.ink };
-    let ir = Rect::from_center_size(r.center(), r.size() * press);
-    icon(ui.painter(), ir, ic, c);
+    ibtn_sized(ui, pal, ic, tip, enabled, on, 32.0)
+}
+
+fn ibtn_sized(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool, size: f32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(size, size), if enabled { Sense::click() } else { Sense::hover() });
+    let (dy, op) = rise();
+    let r = r.translate(vec2(0.0, dy));
+    let (h, press, isc, down) = btn_motion(ui, &resp, enabled);
+    let bg = if on {
+        pal.acc_soft
+    } else if down {
+        pal.press
+    } else {
+        theme::lerp_c(Color32::TRANSPARENT, pal.hover, h)
+    };
+    let br = Rect::from_center_size(r.center(), r.size() * press);
+    let p = ui.painter();
+    p.rect_filled(br, 8.0, bg.gamma_multiply(op));
+    let c = if on { pal.acc } else { pal.ink };
+    let c = c.gamma_multiply(op * if enabled { 1.0 } else { 0.35 });
+    // the zoom-in plus turns a quarter on hover, rotate icons lean the way they turn
+    let ang = match ic {
+        Ic::Plus => (isc - 1.0) / 0.08 * std::f32::consts::FRAC_PI_2,
+        Ic::RotL => -(isc - 1.0) / 0.08 * 0.7,
+        Ic::RotR => (isc - 1.0) / 0.08 * 0.7,
+        _ => 0.0,
+    };
+    theme::icon_t(p, br, ic, c, isc * press, ang);
     if !tip.is_empty() {
         resp.on_hover_text(tip)
     } else {
@@ -40,55 +95,167 @@ fn ibtn(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool) -> R
     }
 }
 
-fn pill_button(ui: &mut Ui, pal: &Pal, text: &str, primary: bool, enabled: bool) -> Response {
-    let font = FontId::new(13.5, FontFamily::Name("medium".into()));
-    let fg = if primary { pal.on_acc } else { pal.ink };
-    let g = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let size = vec2(g.size().x + 28.0, 32.0);
-    let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let t = ui.ctx().animate_bool_with_time(resp.id.with("h"), enabled && resp.hovered(), 0.12);
-    let (bg, stroke) = if primary {
-        (theme::lerp_c(pal.acc, if pal.dark { Color32::from_rgb(160, 132, 250) } else { Color32::from_rgb(61, 26, 153) }, t), Stroke::NONE)
-    } else {
-        (theme::lerp_c(Color32::TRANSPARENT, pal.hover, t), Stroke::new(1.0, pal.line))
+/// A text button, optionally with a leading icon.
+fn tbtn(ui: &mut Ui, pal: &Pal, ic: Option<Ic>, text: &str, kind: Btn, enabled: bool, ink_on: bool) -> Response {
+    let medium = FontId::new(13.0, FontFamily::Name("medium".into()));
+    let font = if kind == Btn::Plain { FontId::proportional(13.0) } else { medium };
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, Color32::WHITE);
+    let pad = match kind {
+        Btn::Primary => 14.0,
+        Btn::Ghost => 12.0,
+        Btn::Plain => 9.0,
     };
-    let r2 = if resp.is_pointer_button_down_on() { r.shrink(0.8) } else { r };
-    ui.painter().rect(r2, 8.0, if enabled { bg } else { bg.gamma_multiply(0.4) }, stroke, StrokeKind::Inside);
-    ui.painter().galley(r2.center() - g.size() / 2.0, g, if enabled { fg } else { fg.gamma_multiply(0.5) });
+    let iw = if ic.is_some() { 22.0 } else { 0.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + pad * 2.0 + iw, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (dy, op) = rise();
+    let r = r.translate(vec2(0.0, dy));
+    let (h, press, isc, down) = btn_motion(ui, &resp, enabled);
+    let ink = theme::anim(ui.ctx(), resp.id.with("ink"), if ink_on { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+    let br = Rect::from_center_size(r.center(), r.size() * press);
+    let p = ui.painter();
+    let dis = if enabled { 1.0 } else { 0.35 };
+    let (bg, stroke, fg) = match kind {
+        Btn::Primary => {
+            if enabled {
+                // a soft glow in the accent colour when hovered
+                p.add(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: pal.acc.gamma_multiply(0.45 * h * op) }.as_shape(br.shrink(3.0), 8));
+            }
+            (theme::lerp_c(pal.acc, pal.acc2, h), Stroke::NONE, pal.on_acc)
+        }
+        Btn::Ghost => {
+            let base = if down { pal.press } else { theme::lerp_c(Color32::TRANSPARENT, pal.hover, h) };
+            (theme::lerp_c(base, pal.ink, ink), Stroke::new(1.0, theme::lerp_c(pal.line2, pal.ink, ink)), theme::lerp_c(pal.ink, pal.bg, ink))
+        }
+        Btn::Plain => (if down { pal.press } else { theme::lerp_c(Color32::TRANSPARENT, pal.hover, h) }, Stroke::NONE, pal.ink),
+    };
+    p.rect(br, 8.0, bg.gamma_multiply(op * dis), Stroke::new(stroke.width, stroke.color.gamma_multiply(op * dis)), StrokeKind::Inside);
+    if kind == Btn::Primary && enabled {
+        // inner top highlight
+        p.hline(br.shrink(6.0).x_range(), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha((38.0 * op) as u8)));
+    }
+    let fg = fg.gamma_multiply(op * dis);
+    let mut x = br.center().x - (g.size().x + iw) * press / 2.0;
+    if let Some(ic) = ic {
+        theme::icon_t(p, Rect::from_center_size(pos2(x + 8.0 * press, br.center().y), vec2(16.0, 16.0)), ic, fg, isc * press, 0.0);
+        x += iw * press;
+    }
+    let text_pos = pos2(x, br.center().y - g.size().y * press / 2.0);
+    if (press - 1.0).abs() < 0.001 {
+        p.galley_with_override_text_color(text_pos, g, fg);
+    } else {
+        let font = if kind == Btn::Plain { FontId::proportional(13.0 * press) } else { FontId::new(13.0 * press, FontFamily::Name("medium".into())) };
+        p.text(text_pos, Align2::LEFT_TOP, text, font, fg);
+    }
     resp
 }
 
+fn pill_button(ui: &mut Ui, pal: &Pal, text: &str, primary: bool, enabled: bool) -> Response {
+    tbtn(ui, pal, None, text, if primary { Btn::Primary } else { Btn::Ghost }, enabled, false)
+}
+
+/// Springs a floating layer into place: it slides by `dy` and scales from `s0` around `pivot`
+/// as `t` goes 0 → 1 (t may overshoot 1 with the spring curve).
+fn spring_layer(ctx: &Context, layer: LayerId, pivot: Pos2, t: f32, dy: f32, s0: f32) {
+    let s = s0 + (1.0 - s0) * t;
+    let tr = vec2(pivot.x * (1.0 - s), pivot.y * (1.0 - s) + dy * (1.0 - t));
+    ctx.set_transform_layer(layer, emath::TSTransform::new(tr, s));
+}
+
+/// Fades in a dim backdrop and springs the dialog `id` up into place.
+fn dialog_motion(ctx: &Context, id: Id) {
+    let t = theme::anim_from(ctx, id.with("open"), 0.0, 1.0, 0.35, theme::spring);
+    let fade = theme::anim_from(ctx, id.with("fade"), 0.0, 1.0, 0.2, |x| x);
+    let screen = ctx.screen_rect();
+    let dark = ctx.style().visuals.dark_mode;
+    let alpha = if dark { 128.0 } else { 51.0 };
+    ctx.layer_painter(LayerId::new(Order::Middle, Id::new("dialog_backdrop"))).rect_filled(screen, 0.0, Color32::from_black_alpha((alpha * fade) as u8));
+    spring_layer(ctx, LayerId::new(Order::Foreground, id), screen.center(), t, 8.0, 0.97);
+}
+
+fn dialog_closed(ctx: &Context, id: Id) {
+    theme::anim_reset(ctx, id.with("open"));
+    theme::anim_reset(ctx, id.with("fade"));
+}
+
+/// A keyboard key chip, like the web version's <kbd>.
+fn kbd(p: &Painter, pal: &Pal, at: Pos2, key: &str) -> f32 {
+    let g = p.layout_no_wrap(key.to_string(), FontId::new(11.0, FontFamily::Name("medium".into())), pal.mute);
+    let r = Rect::from_min_size(at - vec2(0.0, 9.5), vec2(g.size().x + 12.0, 19.0));
+    p.rect(r, 5.0, pal.panel, Stroke::new(1.0, pal.line2), StrokeKind::Inside);
+    p.hline(r.shrink2(vec2(3.0, 0.0)).x_range(), r.max.y - 0.5, Stroke::new(1.0, pal.line2));
+    p.galley(r.center() - g.size() / 2.0, g, pal.mute);
+    r.width()
+}
+
 impl App {
+
     // ------------------------------------------------------------ top bar
 
     fn top_bar(&mut self, ctx: &Context, pal: &Pal) {
         let has = !self.pages.is_empty();
+        let now = ctx.input(|i| i.time);
+        if self.start_t < 0.0 {
+            self.start_t = now;
+        }
+        // buttons rise in on launch, a few at a time (like the web version)
+        let start = self.start_t;
+        let rise_at = |delay: f64| -> (f32, f32) {
+            let t = (((now - start - delay) / 0.5) as f32).clamp(0.0, 1.0);
+            let e = theme::ease_out(t);
+            (10.0 * (1.0 - e), e)
+        };
+        if now - start < 0.7 {
+            ctx.request_repaint();
+        }
+        let doc_t = theme::anim(ctx, Id::new("doc_vis"), if has { 1.0 } else { 0.0 }, 0.3, theme::ease_out);
+        let brand_t = theme::anim(ctx, Id::new("brand_vis"), if has { 1.0 } else { 0.0 }, 0.4, theme::ease_out);
         TopBottomPanel::top("bar").exact_height(52.0).frame(Frame::NONE.fill(pal.panel).inner_margin(Margin::symmetric(10, 0))).show(ctx, |ui| {
             let full = ui.max_rect();
-            ui.painter().hline(full.x_range(), full.max.y, Stroke::new(1.0, pal.line));
+            ui.painter().hline(full.x_range(), full.max.y - 0.5, Stroke::new(1.0, pal.line));
             ui.horizontal_centered(|ui| {
-                if ibtn(ui, pal, Ic::Sidebar, "Pages sidebar (Ctrl+B)", true, self.sidebar).clicked() {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                set_rise(rise_at(0.0));
+                if ibtn(ui, pal, Ic::Sidebar, "Toggle sidebar (Ctrl+B)", true, false).clicked() {
                     self.sidebar = !self.sidebar;
                 }
-                ui.add_space(6.0);
-                if has {
-                    ui.label(RichText::new(&self.name).font(FontId::new(14.0, FontFamily::Name("medium".into()))));
-                    ui.label(RichText::new(format!("{} page{}", self.pages.len(), if self.pages.len() == 1 { "" } else { "s" })).color(pal.faint));
+                set_rise((0.0, 1.0));
+                if brand_t > 0.0 {
+                    ui.add_space(6.0);
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(brand_t);
+                        let dy = 3.0 * (1.0 - brand_t);
+                        let name = FontId::new(14.0, FontFamily::Name("medium".into()));
+                        let g = ui.painter().layout_no_wrap(self.name.clone(), name, pal.ink);
+                        let g2 = ui.painter().layout_no_wrap(format!("{} page{}", self.pages.len(), if self.pages.len() == 1 { "" } else { "s" }), FontId::proportional(13.0), pal.faint);
+                        let w = g.size().x.min(260.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(w + 10.0 + g2.size().x, 32.0), Sense::hover());
+                        let base_y = r.center().y + dy;
+                        let p = ui.painter().with_clip_rect(Rect::from_min_size(r.min, vec2(w, 32.0)).expand2(vec2(0.0, 4.0)));
+                        p.galley(pos2(r.min.x, base_y - g.size().y / 2.0), g, pal.ink);
+                        ui.painter().galley(pos2(r.min.x + w + 10.0, base_y - g2.size().y / 2.0 + 0.5), g2, pal.faint);
+                    });
                 }
             });
-            // centred page navigation
-            if has {
-                let nav = Rect::from_center_size(full.center(), vec2(200.0, 32.0));
-                if nav.min.x > 260.0 {
-                    ui.scope_builder(UiBuilder::new().max_rect(nav).layout(Layout::left_to_right(Align::Center)), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, pal.line)).corner_radius(10).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            if ibtn(ui, pal, Ic::Prev, "Previous page", self.cur > 0, false).clicked() {
+            // page navigation, centred in the window
+            if doc_t > 0.0 {
+                let nav = Rect::from_center_size(full.center(), vec2(176.0, 32.0));
+                if nav.min.x > 300.0 {
+                    let (dy, op) = rise_at(0.0);
+                    ui.scope_builder(UiBuilder::new().max_rect(nav.translate(vec2(0.0, dy))).layout(Layout::left_to_right(Align::Center)), |ui| {
+                        ui.multiply_opacity(op * doc_t);
+                        Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, pal.line)).corner_radius(10).inner_margin(Margin::same(1)).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if ibtn_sized(ui, pal, Ic::Prev, "Previous page", self.cur > 0, false, 28.0).clicked() {
                                 let c = self.cur.saturating_sub(1);
                                 self.goto(ctx, c);
                             }
-                            let r = ui.add(TextEdit::singleline(&mut self.page_input).desired_width(44.0).horizontal_align(Align::Center).frame(false).font(FontId::proportional(13.5)));
+                            let r = ui.add(TextEdit::singleline(&mut self.page_input).desired_width(40.0).horizontal_align(Align::Center).frame(false).font(FontId::proportional(13.0)).margin(Margin::symmetric(2, 5)));
+                            if r.hovered() && !r.has_focus() {
+                                ui.painter().rect_filled(r.rect, 7.0, pal.hover);
+                            }
+                            if r.has_focus() {
+                                ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.0, pal.acc), StrokeKind::Inside);
+                            }
                             if r.lost_focus() {
                                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                                     if let Ok(n) = self.page_input.trim().parse::<usize>() {
@@ -97,9 +264,9 @@ impl App {
                                 }
                                 self.page_input = (self.cur + 1).to_string();
                             }
-                            ui.label(RichText::new(format!("of {}", self.pages.len())).color(pal.mute));
-                            ui.add_space(4.0);
-                            if ibtn(ui, pal, Ic::Next, "Next page", self.cur + 1 < self.pages.len(), false).clicked() {
+                            ui.label(RichText::new(format!("of {}", self.pages.len())).color(pal.mute).size(13.0));
+                            ui.add_space(2.0);
+                            if ibtn_sized(ui, pal, Ic::Next, "Next page", self.cur + 1 < self.pages.len(), false, 28.0).clicked() {
                                 self.goto(ctx, self.cur + 1);
                             }
                         });
@@ -107,50 +274,54 @@ impl App {
                 }
             }
             ui.scope_builder(UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if has {
-                    if pill_button(ui, pal, "Export", true, true).on_hover_text("Export (Ctrl+E)").clicked() {
-                        self.open_export();
-                    }
-                    let er = pill_button(ui, pal, if self.edit { "Done" } else { "Edit" }, false, true).on_hover_text("Edit mode (E)");
-                    if er.clicked() {
-                        let e = !self.edit;
-                        self.set_edit(ctx, e);
-                    }
+                ui.spacing_mut().item_spacing.x = 4.0;
+                set_rise(rise_at(0.1));
+                if tbtn(ui, pal, None, "Export", Btn::Primary, has, false).on_hover_text("Export (Ctrl+E)").clicked() {
+                    self.open_export();
                 }
-                if ibtn(ui, pal, Ic::Open, "Open (Ctrl+O)", true, false).clicked() {
+                set_rise(rise_at(0.05));
+                let er = tbtn(ui, pal, Some(Ic::Edit), "Edit", Btn::Ghost, has, self.edit).on_hover_text("Edit mode (E)");
+                if er.clicked() {
+                    let e = !self.edit;
+                    self.set_edit(ctx, e);
+                }
+                if tbtn(ui, pal, Some(Ic::Open), "Open", Btn::Plain, true, false).on_hover_text("Open (Ctrl+O)").clicked() {
                     self.open_dialog(None);
                 }
-                if has {
+                if doc_t > 0.0 {
+                    let (dy, op) = rise_at(0.05);
+                    set_rise((dy, op * doc_t));
                     if ibtn(ui, pal, Ic::Search, "Find (Ctrl+F)", true, self.find.open).clicked() {
                         self.find.open = !self.find.open;
                         self.find.focus = self.find.open;
                     }
                     ui.add_space(4.0);
-                    ui.allocate_ui_with_layout(vec2(124.0, 34.0), Layout::left_to_right(Align::Center), |ui| {
-                        Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, pal.line)).corner_radius(10).show(ui, |ui| {
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(op * doc_t);
+                        set_rise((dy, 1.0));
+                        Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, pal.line)).corner_radius(10).inner_margin(Margin::same(1)).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            if ibtn(ui, pal, Ic::Minus, "Zoom out (Ctrl −)", true, false).clicked() {
+                            if ibtn_sized(ui, pal, Ic::Plus, "Zoom in (Ctrl +)", true, false, 28.0).clicked() {
                                 self.fit = None;
-                                self.zoom_to(ctx, self.pending_zoom() / 1.25, None, 0.22);
+                                self.zoom_to(ctx, self.pending_zoom() * 1.25, None, 0.22);
                             }
                             let pct = format!("{:.0}%", self.pending_zoom() * 100.0);
-                            let (r, resp) = ui.allocate_exact_size(vec2(54.0, 32.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(r, 8.0, pal.hover);
-                            }
+                            let (r, resp) = ui.allocate_exact_size(vec2(52.0, 28.0), Sense::click());
+                            let h = theme::anim(ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                            ui.painter().rect_filled(r, 8.0, theme::lerp_c(Color32::TRANSPARENT, pal.hover, h));
                             ui.painter().text(r.center(), Align2::CENTER_CENTER, pct, FontId::proportional(12.5), pal.mute);
                             if resp.on_hover_text("Fit page / fit width (Ctrl+0)").clicked() {
                                 let f = if self.fit == Some(Fit::Page) { Fit::Width } else { Fit::Page };
                                 self.do_fit(ctx, f, true);
                             }
-                            if ibtn(ui, pal, Ic::Plus, "Zoom in (Ctrl +)", true, false).clicked() {
+                            if ibtn_sized(ui, pal, Ic::Minus, "Zoom out (Ctrl −)", true, false, 28.0).clicked() {
                                 self.fit = None;
-                                self.zoom_to(ctx, self.pending_zoom() * 1.25, None, 0.22);
+                                self.zoom_to(ctx, self.pending_zoom() / 1.25, None, 0.22);
                             }
                         });
                     });
                 }
+                set_rise((0.0, 1.0));
             });
         });
     }
@@ -232,7 +403,13 @@ impl App {
         let mut thumb_wants: Vec<ThumbKey> = vec![];
         sa.show_viewport(ui, |ui, vp| {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), total), Sense::hover());
-            let painter = ui.painter().clone();
+            let mut painter = ui.painter().clone();
+            let now = ctx.input(|i| i.time);
+            let open_k = theme::ease_out(((now - self.doc_t0) / 0.6) as f32);
+            if open_k < 1.0 {
+                painter.set_opacity(open_k);
+                ctx.request_repaint();
+            }
             let first = tops.partition_point(|t| *t + 300.0 < vp.min.y);
             let ptr = ctx.input(|i| i.pointer.hover_pos());
             for i in first..self.pages.len() {
@@ -245,12 +422,14 @@ impl App {
                 let item = box_r.expand2(vec2(10.0, 6.0)).with_max_y(box_r.max.y + 22.0);
                 let resp = ui.interact(item, Id::new(("th", pg.id)), Sense::click_and_drag());
                 let sel = self.sel.contains(&pg.id);
-                let hov = ctx.animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.15);
-                let lift = vec2(0.0, -2.0 * hov);
+                let hov = theme::anim(&ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                let rise_k = theme::ease_out(((now - self.doc_t0 - 0.03 * (i.min(8) as f64)) / 0.4) as f32);
+                let lift = vec2(0.0, -2.0 * hov + 10.0 * (1.0 - rise_k));
                 let br = box_r.translate(lift);
                 let dragged = matches!(&self.drag, Drag::Thumbs { ids, .. } if ids.contains(&pg.id));
                 let alpha = if dragged { 0.35 } else { 1.0 };
                 if sel {
+                    painter.add(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: pal.acc.gamma_multiply(0.35) }.as_shape(br, 4));
                     painter.rect_stroke(br.expand(2.0), 5.0, Stroke::new(2.0, pal.acc), StrokeKind::Outside);
                 } else {
                     painter.add(egui::epaint::Shadow { offset: [0, 2], blur: (4.0 + 8.0 * hov) as u8, spread: 0, color: Color32::from_black_alpha((30.0 + 40.0 * hov) as u8) }.as_shape(br, 3));
@@ -429,6 +608,15 @@ impl App {
             self.empty_state(ui, pal);
             return;
         }
+        let te = theme::anim(&ctx, Id::new("top_extra"), if self.edit { 48.0 } else { 0.0 }, 0.35, theme::spring);
+        if (te - self.top_extra).abs() > 0.01 {
+            let old = self.top_extra;
+            self.top_extra = te;
+            // only shift the content when the first page is in view
+            if self.scroll.y > 2.0 {
+                self.scroll.y += te - old;
+            }
+        }
         if let Some(a) = &self.anim {
             let t = ((now - a.t0) / a.dur) as f32;
             let (z, anchor, done) = (a.from + (a.to - a.from) * ease(t), a.anchor, t >= 1.0);
@@ -475,47 +663,64 @@ impl App {
                 self.side_reveal_soft();
             }
         }
-        // settle render level
-        let lvl = (self.zoom * PX * ppp * 1000.0).round() as u32;
+        // settle the render level once zooming has stopped; the zoom is snapped to the level so
+        // tiles match the drawn page pixel for pixel
+        let lvl = (self.zoom * 1e5).round() as u32;
         if self.anim.is_none() && (now - self.settle_t > 0.1 || self.level == 0) {
             if lvl != self.level {
                 self.prev_level = if self.level == 0 { lvl } else { self.level };
                 self.level = lvl;
             }
+            self.zoom = self.level as f32 / 1e5;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(110));
         }
-
-        let painter = ui.painter_at(rect);
+        let mut painter = ui.painter_at(rect);
         let off = rect.min.to_vec2() - self.scroll;
+        // a freshly opened document pops in: fades up and grows from 96%
+        let open_k = theme::ease_out(((now - self.doc_t0) / 0.45) as f32);
+        if open_k < 1.0 {
+            painter.set_opacity(open_k);
+            ctx.request_repaint();
+        }
         let first = Self::page_at(&rects, self.scroll.y - 40.0);
         let mut visible = vec![];
+        let snap = |p: Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
         for i in first..self.pages.len() {
-            let r = rects[i].translate(off);
-            if r.min.y > rect.max.y + 40.0 {
+            let r0 = rects[i].translate(off);
+            if r0.min.y > rect.max.y + 40.0 {
                 break;
             }
+            // whole device pixels, so tiles land exactly on the screen's pixel grid
+            let r = Rect::from_min_size(snap(r0.min), r0.size());
+            let r = if open_k < 1.0 { Rect::from_center_size(r.center(), r.size() * (0.96 + 0.04 * open_k)) } else { r };
             visible.push((i, r));
         }
         let mut touched_tiles = vec![];
         let mut touched_thumbs = vec![];
         for &(i, r) in &visible {
             let pg = &self.pages[i];
-            painter.add(egui::epaint::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(if pal.dark { 90 } else { 38 }) }.as_shape(r, 3));
+            painter.add(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if pal.dark { 80 } else { 30 }) }.as_shape(r, 3));
+            painter.add(egui::epaint::Shadow { offset: [0, 1], blur: 2, spread: 0, color: Color32::from_black_alpha(15) }.as_shape(r, 3));
             painter.rect_filled(r, 3.0, Color32::WHITE);
+            painter.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_black_alpha(13)), StrokeKind::Outside);
             if let Some((s, idx)) = pg.src {
                 let tk = ThumbKey { src: s as u32, idx: idx as u32, rot: pg.rot };
                 if let Some(t) = self.thumbs.get(&tk) {
                     painter.image(t.tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     touched_thumbs.push(tk);
+                } else {
+                    shimmer(&painter, r, now);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 }
-                for lv in [self.prev_level, self.level] {
-                    if lv == 0 || (lv == self.prev_level && lv == self.level && lv != self.level) {
+                let levels: &[u32] = if self.prev_level != self.level { &[self.prev_level, self.level] } else { &[self.level] };
+                for &lv in levels {
+                    if lv == 0 {
                         continue;
                     }
                     let (pw, ph) = self.disp(pg);
-                    let sc = lv as f32 / 1000.0;
-                    let (fw, fh) = ((pw * sc).ceil(), (ph * sc).ceil());
+                    let fw = self.page_px(pg, lv, ppp) as f32;
+                    let fh = (ph * fw / pw).round().max(1.0);
                     let k = r.width() / fw;
                     let vr = r.intersect(rect);
                     if vr.width() <= 0.0 || vr.height() <= 0.0 {
@@ -527,7 +732,7 @@ impl App {
                     let ty1 = (((vr.max.y - r.min.y) / k - 0.01) / TILE as f32).floor().min((fh / TILE as f32).ceil() - 1.0) as i32;
                     for ty in ty0..=ty1 {
                         for tx in tx0..=tx1 {
-                            let key = TileKey { src: s as u32, idx: idx as u32, rot: pg.rot, level: lv, tx: tx as u16, ty: ty as u16 };
+                            let key = TileKey { src: s as u32, idx: idx as u32, rot: pg.rot, level: fw as u32, tx: tx as u16, ty: ty as u16 };
                             if let Some(t) = self.tiles.get(&key) {
                                 let tw = (fw - (tx * TILE) as f32).min(TILE as f32);
                                 let th = (fh - (ty * TILE) as f32).min(TILE as f32);
@@ -539,21 +744,55 @@ impl App {
                     }
                 }
             }
-            self.draw_marks(&ctx, &painter, pg, r, pal);
-            if let Some((pid, all, cur)) = &self.find.rects {
+            // highlights and search matches, multiplied into the page like marker ink
+            let base = self.base(pg);
+            let to_rect = |q: &[f32; 4]| Rect::from_two_pos(Self::to_screen(pg.rot, base, r, [q[0], q[1]]), Self::to_screen(pg.rot, base, r, [q[0] + q[2], q[1] + q[3]]));
+            let mut quads = vec![];
+            for m in &pg.marks {
+                if let Mark::Highlight { r: q, color, .. } = m {
+                    quads.push(multiply::Quad { rect: to_rect(q), color: c32(*color), strength: 0.42, radius: 1.5 });
+                }
+            }
+            if let Drag::Rect { pid, tool: Tool::Highlight, a, b } = &self.drag {
                 if *pid == pg.id {
-                    let base = self.base(pg);
-                    for (q, strong) in all.iter().map(|q| (q, false)).chain(cur.iter().map(|q| (q, true))) {
-                        let a = Self::to_screen(pg.rot, base, r, [q[0] - 1.0, q[1] - 1.0]);
-                        let b = Self::to_screen(pg.rot, base, r, [q[0] + q[2] + 1.0, q[1] + q[3] + 1.0]);
-                        let hr = Rect::from_two_pos(a, b);
-                        if strong {
-                            painter.rect(hr, 2.0, Color32::from_rgba_unmultiplied(255, 150, 20, 90), Stroke::new(1.5, Color32::from_rgb(255, 150, 20)), StrokeKind::Outside);
-                        } else {
-                            painter.rect_filled(hr, 2.0, Color32::from_rgba_unmultiplied(255, 214, 60, 80));
-                        }
+                    let spans = self.text_span(pg, *a, *b).unwrap_or_else(|| vec![[a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()]]);
+                    for q in &spans {
+                        quads.push(multiply::Quad { rect: to_rect(q), color: c32(self.color), strength: 0.42, radius: 1.5 });
                     }
                 }
+            }
+            let mut ring = None;
+            if let Some((pid, all, cur)) = &self.find.rects {
+                if *pid == pg.id {
+                    let s = r.width() / self.disp(pg).0;
+                    let pad = 1.0 * s;
+                    for q in all {
+                        quads.push(multiply::Quad { rect: to_rect(q).expand(pad), color: Color32::from_rgb(255, 216, 77), strength: 0.5, radius: 2.0 * s.min(1.5) });
+                    }
+                    // the current match pops in: scales down from 125% and fades up
+                    let pt = ((now - self.find.pulse) as f32 / 0.7).clamp(0.0, 1.0);
+                    if pt < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    let grow = 1.0 + 0.25 * (1.0 - theme::ease_out(pt));
+                    let strength = 0.7 * (pt / 0.6).min(1.0);
+                    let mut union = Rect::NOTHING;
+                    for q in cur {
+                        let hr = to_rect(q).expand(pad);
+                        union = union.union(hr);
+                        quads.push(multiply::Quad { rect: Rect::from_center_size(hr.center(), hr.size() * grow), color: Color32::from_rgb(255, 159, 26), strength, radius: 2.0 * s.min(1.5) });
+                    }
+                    if union.is_positive() {
+                        ring = Some((union, pt));
+                    }
+                }
+            }
+            if !quads.is_empty() {
+                painter.add(multiply::callback(rect, quads));
+            }
+            self.draw_marks(&ctx, &painter, pg, r, pal);
+            if let Some((u, pt)) = ring {
+                painter.rect_stroke(u.expand(1.0), 3.0, Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 159, 26, (102.0 * pt) as u8)), StrokeKind::Outside);
             }
         }
         for k in touched_tiles {
@@ -632,11 +871,7 @@ impl App {
                     }
                     p.add(Shape::line(line, Stroke::new(w, c)));
                 }
-                Mark::Highlight { r: q, color, .. } => {
-                    let a = Self::to_screen(pg.rot, base, r, [q[0], q[1]]);
-                    let b = Self::to_screen(pg.rot, base, r, [q[0] + q[2], q[1] + q[3]]);
-                    p.rect_filled(Rect::from_two_pos(a, b), 1.0, Color32::from_rgba_unmultiplied(color[0], color[1], color[2], 100));
-                }
+                Mark::Highlight { .. } => {}
                 Mark::Redact { r: q, .. } => {
                     let a = Self::to_screen(pg.rot, base, r, [q[0], q[1]]);
                     let b = Self::to_screen(pg.rot, base, r, [q[0] + q[2], q[1] + q[3]]);
@@ -760,6 +995,9 @@ impl App {
                     self.drag = Drag::Ink { pid: pg.id, mid: id };
                 }
                 Tool::Highlight | Tool::Redact => {
+                    if self.tool == Tool::Highlight {
+                        self.want_chars(&pg);
+                    }
                     self.drag = Drag::Rect { pid: pg.id, tool: self.tool, a: q, b: q };
                 }
             }
@@ -853,6 +1091,18 @@ impl App {
                         *pts = simplify(pts, 0.35);
                     }
                 }
+                Drag::Rect { pid, tool: Tool::Highlight, a, b } if dist(a, b) > 2.0 && self.pages.iter().find(|p| p.id == pid).and_then(|pg| self.text_span(pg, a, b)).is_some() => {
+                    let pg = self.pages.iter().find(|p| p.id == pid).unwrap().clone();
+                    let spans = self.text_span(&pg, a, b).unwrap();
+                    self.snapshot();
+                    let color = self.color;
+                    let ids: Vec<u64> = spans.iter().map(|_| self.id()).collect();
+                    if let Some(p) = self.page_mut(pid) {
+                        for (q, id) in spans.into_iter().zip(ids) {
+                            p.marks.push(Mark::Highlight { id, r: q, color });
+                        }
+                    }
+                }
                 Drag::Rect { pid, tool, a, b } => {
                     let r = [a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()];
                     if r[2] > 3.0 && r[3] > 3.0 {
@@ -868,8 +1118,8 @@ impl App {
                 _ => {}
             }
         }
-        // live rectangle preview
-        if let Drag::Rect { pid, tool, a, b } = &self.drag {
+        // live redaction preview (highlights preview inside the page, multiplied)
+        if let Drag::Rect { pid, tool: tool @ Tool::Redact, a, b } = &self.drag {
             if let Some(i) = self.pages.iter().position(|p| p.id == *pid) {
                 let r = rects[i].translate(off);
                 let pg = &self.pages[i];
@@ -1094,41 +1344,116 @@ impl App {
     // ------------------------------------------------------------ empty state
 
     fn empty_state(&mut self, ui: &mut Ui, pal: &Pal) {
+        let ctx = ui.ctx().clone();
         let r = ui.max_rect();
-        let t = ui.ctx().animate_bool_with_time(Id::new("empty_in"), true, 0.5);
-        let hover_files = ui.input(|i| !i.raw.hovered_files.is_empty());
-        let card = Rect::from_center_size(r.center() + vec2(0.0, 10.0 * (1.0 - ease(t))), vec2(520.0_f32.min(r.width() - 40.0), 380.0));
-        let ht = ui.ctx().animate_bool_with_time(Id::new("drop_h"), hover_files, 0.2);
+        let over = ui.input(|i| !i.raw.hovered_files.is_empty());
+        // the card rises in once, then reacts to hover and to files dragged over the window
+        let rise_t = theme::anim_from(&ctx, Id::new("empty_rise"), -0.17, 1.0, 0.7, |t| t);
+        let e = theme::ease_out((rise_t.max(0.0) / 0.857).min(1.0));
+        let card = Rect::from_center_size(r.center() + vec2(0.0, 10.0 * (1.0 - e)), vec2(520.0_f32.min(r.width() - 48.0), 372.0));
+        let hover = ui.rect_contains_pointer(card) || over;
+        let spread = theme::anim(&ctx, Id::new("empty_spread"), if hover { 1.0 } else { 0.0 }, 0.5, theme::spring);
+        let ov = theme::anim(&ctx, Id::new("empty_over"), if over { 1.0 } else { 0.0 }, 0.3, theme::spring);
         let p = ui.painter().clone();
-        p.rect(card, 20.0, theme::lerp_c(Color32::TRANSPARENT, pal.acc_soft, ht), Stroke::new(1.5, theme::lerp_c(pal.line, pal.acc, ht)), StrokeKind::Inside);
-        let lc = theme::lerp_c(pal.mute, pal.acc, 0.6 + 0.4 * ht);
-        theme::logo(&p, card.center() + vec2(0.0, -96.0), 92.0 + 8.0 * ht, lc);
-        p.text(card.center() + vec2(0.0, -14.0), Align2::CENTER_CENTER, "Open a PDF", FontId::new(24.0, FontFamily::Name("medium".into())), pal.ink);
-        p.text(card.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Drop a file here, or pick one. Big documents open", FontId::proportional(14.0), pal.mute);
-        p.text(card.center() + vec2(0.0, 38.0), Align2::CENTER_CENTER, "instantly and stay smooth while you scroll.", FontId::proportional(14.0), pal.mute);
-        let br = Rect::from_center_size(card.center() + vec2(0.0, 86.0), vec2(130.0, 38.0));
+        let op = e;
+        let card = Rect::from_center_size(card.center(), card.size() * (1.0 + 0.015 * ov));
+        // dashed border, filling with the accent when a file is dragged over
+        p.rect_filled(card, 20.0, theme::lerp_c(Color32::TRANSPARENT, pal.acc_soft, ov.clamp(0.0, 1.0)).gamma_multiply(op));
+        let bc = theme::lerp_c(pal.line2, pal.acc, ov.clamp(0.0, 1.0)).gamma_multiply(op);
+        let pts = rounded_outline(card, 20.0);
+        p.extend(Shape::dashed_line(&pts, Stroke::new(1.5, bc), 6.0, 5.0));
+
+        // three paper sheets that fan out
+        let stack = Rect::from_min_size(pos2(card.center().x - 75.0, card.min.y + 44.0), vec2(150.0, 116.0));
+        let sheet = |left: f32, top: f32, rot_deg: f32, dx: f32, dy: f32, lines: &[(f32, bool)]| {
+            let size = vec2(76.0, 98.0);
+            let c = stack.min + vec2(left + size.x / 2.0 + dx, top + size.y / 2.0 + dy);
+            let ang = rot_deg.to_radians();
+            // shadow
+            for k in 0..4 {
+                let grow = 2.0 + k as f32 * 3.0;
+                let poly = theme::rotated_rect(c + vec2(0.0, 6.0), size + vec2(grow, grow), 6.0 + grow / 2.0, ang);
+                p.add(Shape::convex_polygon(poly, Color32::from_black_alpha((14.0 * op) as u8), Stroke::NONE));
+            }
+            let poly = theme::rotated_rect(c, size, 6.0, ang);
+            p.add(Shape::convex_polygon(poly, pal.panel.gamma_multiply(op), Stroke::new(1.0, pal.line2.gamma_multiply(op))));
+            let rot = emath::Rot2::from_angle(ang);
+            let _ = rot;
+            let mut y = -size.y / 2.0 + 13.0;
+            for (w, acc) in lines {
+                let x0 = -size.x / 2.0 + 11.0;
+                let len = (size.x - 22.0) * w;
+                let mid = c + rot * vec2(x0 + len / 2.0, y + 2.0);
+                let bar = theme::rotated_rect(mid, vec2(len, 4.0), 2.0, ang);
+                p.add(Shape::convex_polygon(bar, if *acc { pal.acc } else { pal.line2 }.gamma_multiply(op), Stroke::NONE));
+                y += 10.0;
+            }
+        };
+        let s = spread;
+        sheet(12.0, 14.0, -9.0 - 6.0 * s, -8.0 * s, 2.0 * s, &[(1.0, false), (1.0, false), (0.7, false), (1.0, false)]);
+        sheet(62.0, 14.0, 8.0 + 6.0 * s, 8.0 * s, 2.0 * s, &[(1.0, false), (0.6, false), (1.0, false), (1.0, false)]);
+        sheet(37.0, 4.0, 0.0, 0.0, -6.0 * s, &[(0.55, true), (1.0, false), (1.0, false), (0.5, false), (1.0, false)]);
+
+        let ty = stack.max.y + 20.0;
+        p.text(pos2(card.center().x, ty + 14.0), Align2::CENTER_CENTER, "Open a PDF", FontId::new(24.0, FontFamily::Name("medium".into())), pal.ink.gamma_multiply(op));
+        for (k, line) in ["Drop a file here, or pick one. Big documents open", "instantly and stay smooth while you scroll."].iter().enumerate() {
+            p.text(pos2(card.center().x, ty + 46.0 + k as f32 * 21.0), Align2::CENTER_CENTER, *line, FontId::proportional(14.0), pal.mute.gamma_multiply(op));
+        }
+        let br = Rect::from_center_size(pos2(card.center().x, ty + 110.0), vec2(124.0, 38.0));
         let mut clicked = false;
         ui.scope_builder(UiBuilder::new().max_rect(br).layout(Layout::centered_and_justified(Direction::LeftToRight)), |ui| {
-            clicked = pill_button(ui, pal, "Choose file", true, true).clicked();
+            ui.multiply_opacity(op);
+            clicked = tbtn(ui, pal, None, "Choose file", Btn::Primary, true, false).clicked();
         });
         if clicked {
             self.open_dialog(None);
         }
-        p.text(card.center() + vec2(0.0, 140.0), Align2::CENTER_CENTER, "Ctrl+O open   ·   E edit   ·   Ctrl+E export   ·   Ctrl+F find", FontId::proportional(12.0), pal.faint);
-        if let Some(e) = &self.fatal {
-            p.text(card.center_bottom() + vec2(0.0, 30.0), Align2::CENTER_TOP, e, FontId::proportional(12.5), pal.danger);
+        // shortcut hints with key chips
+        let hints: [(&[&str], &str); 4] = [(&["Ctrl", "O"], "open"), (&["E"], "edit"), (&["Ctrl", "E"], "export"), (&["Ctrl", "F"], "find")];
+        let pf = p.clone();
+        let measure = |keys: &[&str], label: &str| -> f32 {
+            let mut w = 0.0;
+            for k in keys {
+                w += pf.layout_no_wrap(k.to_string(), FontId::new(11.0, FontFamily::Name("medium".into())), pal.mute).size().x + 12.0 + 4.0;
+            }
+            w + pf.layout_no_wrap(label.to_string(), FontId::proportional(12.0), pal.faint).size().x + 2.0
+        };
+        let total: f32 = hints.iter().map(|(k, l)| measure(k, l)).sum::<f32>() + 16.0 * 3.0;
+        let mut x = card.center().x - total / 2.0;
+        let y = ty + 160.0;
+        let mut pk = p.clone();
+        pk.set_opacity(op);
+        for (keys, label) in hints {
+            for k in keys {
+                x += kbd(&pk, pal, pos2(x, y), k) + 4.0;
+            }
+            let g = pk.layout_no_wrap(label.to_string(), FontId::proportional(12.0), pal.faint);
+            let w = g.size().x;
+            pk.galley(pos2(x + 2.0, y - g.size().y / 2.0), g, pal.faint);
+            x += w + 2.0 + 16.0;
+        }
+        if let Some(err) = &self.fatal {
+            p.text(card.center_bottom() + vec2(0.0, 24.0), Align2::CENTER_TOP, err, FontId::proportional(12.5), pal.danger);
+        }
+        if hover {
+            ctx.set_cursor_icon(CursorIcon::Default);
         }
     }
 
     // ------------------------------------------------------------ floating edit toolbar
 
     fn edit_toolbar(&mut self, ctx: &Context, pal: &Pal) {
-        let t = ctx.animate_bool_with_time(Id::new("tb_anim"), self.edit, 0.28);
-        if t <= 0.0 || self.pages.is_empty() {
+        let on = self.edit && !self.pages.is_empty();
+        let t = theme::anim(ctx, Id::new("tb_move"), if on { 1.0 } else { 0.0 }, 0.35, theme::spring);
+        let fade = theme::anim(ctx, Id::new("tb_fade"), if on { 1.0 } else { 0.0 }, 0.2, |x| x);
+        if fade <= 0.001 {
             return;
         }
-        let top = self.view.min.y + 14.0 - 14.0 * (1.0 - ease(t));
-        Area::new(Id::new("edit_tb")).order(Order::Foreground).fixed_pos(pos2(self.view.center().x, top)).pivot(Align2::CENTER_TOP).show(ctx, |ui| {
+        let top = self.view.min.y + 14.0;
+        let pivot = pos2(self.view.center().x, top);
+        spring_layer(ctx, LayerId::new(Order::Foreground, Id::new("edit_tb")), pivot, t, -14.0, 0.97);
+        let t = fade;
+        Area::new(Id::new("edit_tb")).order(Order::Foreground).fixed_pos(pivot).pivot(Align2::CENTER_TOP).show(ctx, |ui| {
             ui.multiply_opacity(t);
             Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(14).inner_margin(Margin::same(5)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1154,8 +1479,8 @@ impl App {
                         rects.push((tool, r));
                     }
                     if let Some((_, r)) = rects.iter().find(|(t, _)| *t == self.tool) {
-                        let x = ctx.animate_value_with_time(Id::new("ind_x"), r.min.x - start.x, 0.22);
-                        let w = ctx.animate_value_with_time(Id::new("ind_w"), r.width(), 0.22);
+                        let x = theme::anim(ctx, Id::new("ind_x"), r.min.x - start.x, 0.3, theme::spring);
+                        let w = theme::anim(ctx, Id::new("ind_w"), r.width(), 0.3, theme::spring);
                         ui.painter().set(ind, Shape::rect_filled(Rect::from_min_size(pos2(start.x + x, r.min.y), vec2(w, r.height())), 9.0, pal.acc_soft));
                     }
                     ui.add_space(6.0);
@@ -1210,12 +1535,27 @@ impl App {
     // ------------------------------------------------------------ find
 
     fn find_bar(&mut self, ctx: &Context, pal: &Pal) {
-        let t = ctx.animate_bool_with_time(Id::new("find_anim"), self.find.open && !self.pages.is_empty(), 0.2);
-        if t <= 0.0 {
+        let on = self.find.open && !self.pages.is_empty();
+        let mv = theme::anim(ctx, Id::new("find_move"), if on { 1.0 } else { 0.0 }, 0.25, theme::spring);
+        let t = theme::anim(ctx, Id::new("find_fade"), if on { 1.0 } else { 0.0 }, 0.18, |x| x);
+        if t <= 0.001 {
             return;
         }
         let now = ctx.input(|i| i.time);
-        Area::new(Id::new("find")).order(Order::Foreground).fixed_pos(pos2(self.view.max.x - 14.0, self.view.min.y + 10.0 - 8.0 * (1.0 - ease(t)))).pivot(Align2::RIGHT_TOP).show(ctx, |ui| {
+        // a little shake when Enter finds nothing
+        let st = ((now - self.find.shake) / 0.35) as f32;
+        let shake = if (0.0..1.0).contains(&st) {
+            ctx.request_repaint();
+            let keys = [(0.0, 0.0), (0.25, -5.0), (0.5, 4.0), (0.75, -2.0), (1.0, 0.0)];
+            let k = keys.windows(2).find(|w| st >= w[0].0 && st <= w[1].0).unwrap();
+            let f = (st - k[0].0) / (k[1].0 - k[0].0);
+            k[0].1 + (k[1].1 - k[0].1) * f
+        } else {
+            0.0
+        };
+        let pivot = pos2(self.view.max.x - 14.0 + shake, self.view.min.y + 10.0);
+        spring_layer(ctx, LayerId::new(Order::Foreground, Id::new("find")), pivot, mv, -8.0, 0.98);
+        Area::new(Id::new("find")).order(Order::Foreground).fixed_pos(pivot).pivot(Align2::RIGHT_TOP).show(ctx, |ui| {
             ui.multiply_opacity(t);
             Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(12).inner_margin(Margin::same(6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1237,9 +1577,16 @@ impl App {
                         } else {
                             self.step_find(if back { -1 } else { 1 });
                         }
+                        let (have, total) = self.index_done();
+                        if self.find.hits.is_empty() && have >= total && !self.find.q.trim().is_empty() {
+                            self.find.shake = now;
+                        }
                         r.request_focus();
                     }
                     let (have, total) = self.index_done();
+                    if have < total {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                    }
                     let stat = if self.find.q.trim().is_empty() {
                         String::new()
                     } else if self.find.hits.is_empty() {
@@ -1290,13 +1637,21 @@ impl App {
                 self.toast = None;
             } else {
                 let a = (age / 0.2).min(1.0).min(((life + 0.3 - age) / 0.3).max(0.0));
-                Area::new(Id::new("toast")).order(Order::Tooltip).fixed_pos(pos2(self.view.center().x, self.view.max.y - 24.0 + 12.0 * (1.0 - ease(a)))).pivot(Align2::CENTER_BOTTOM).interactable(false).show(ctx, |ui| {
+                let mv = if age < life { theme::spring((age / 0.35).min(1.0)) } else { 1.0 };
+                let pivot = pos2(self.view.center().x, self.view.max.y - 24.0);
+                spring_layer(ctx, LayerId::new(Order::Tooltip, Id::new("toast")), pivot, mv, 16.0, 0.96);
+                Area::new(Id::new("toast")).order(Order::Tooltip).fixed_pos(pivot).pivot(Align2::CENTER_BOTTOM).interactable(false).show(ctx, |ui| {
                     ui.multiply_opacity(a);
                     Frame::NONE.fill(pal.ink).corner_radius(10).inner_margin(Margin::symmetric(16, 10)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
-                        ui.label(RichText::new(&msg).color(pal.bg).size(13.0));
+                        ui.label(RichText::new(&msg).color(pal.bg).size(13.0).strong());
                     });
                 });
-                ctx.request_repaint();
+                // animate in and out; stay still (no redraws) in between
+                if age < 0.4 || age > life {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f32(life - age));
+                }
             }
         }
         // busy
@@ -1317,7 +1672,6 @@ impl App {
         // zoom and page HUDs
         for (id, t0, text, align, pos) in [
             ("zhud", self.zoom_hud, format!("{:.0}%", self.pending_zoom() * 100.0), Align2::CENTER_BOTTOM, pos2(self.view.center().x, self.view.max.y - 28.0)),
-            ("phud", self.page_hud, format!("{} / {}", self.cur + 1, self.pages.len()), Align2::RIGHT_BOTTOM, pos2(self.view.max.x - 22.0, self.view.max.y - 22.0)),
         ] {
             let age = (now - t0) as f32;
             if self.pages.is_empty() || age > 1.2 || self.toast.is_some() && id == "zhud" {
@@ -1468,14 +1822,18 @@ impl App {
     }
 
     fn export_dialog(&mut self, ctx: &Context, pal: &Pal) {
-        let Some(mut d) = self.export.take() else { return };
+        let Some(mut d) = self.export.take() else {
+            dialog_closed(ctx, Id::new("export"));
+            return;
+        };
         let mut go = false;
         let mut close = false;
         let has_ch = !self.chapters().is_empty();
         if !has_ch && d.split == Split::Chapters {
             d.split = Split::One;
         }
-        let m = Modal::new(Id::new("export")).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
+        dialog_motion(ctx, Id::new("export"));
+        let m = Modal::new(Id::new("export")).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Export").font(FontId::new(17.0, FontFamily::Name("medium".into()))));
@@ -1595,7 +1953,8 @@ impl App {
             });
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill_button(ui, pal, "Export", true, files > 0 && !bad).clicked() {
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                if pill_button(ui, pal, "Export", true, files > 0 && !bad).clicked() || (enter && files > 0 && !bad) {
                     go = true;
                 }
                 if pill_button(ui, pal, "Cancel", false, true).clicked() {
@@ -1663,9 +2022,13 @@ impl App {
     }
 
     fn confirm_dialog(&mut self, ctx: &Context, pal: &Pal) {
-        let Some(c) = self.confirm.take() else { return };
+        let Some(c) = self.confirm.take() else {
+            dialog_closed(ctx, Id::new("confirm"));
+            return;
+        };
         let mut answer = None;
-        let m = Modal::new(Id::new("confirm")).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
+        dialog_motion(ctx, Id::new("confirm"));
+        let m = Modal::new(Id::new("confirm")).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(RichText::new(&c.title).font(FontId::new(15.0, FontFamily::Name("medium".into()))));
             ui.add_space(4.0);
@@ -1863,6 +2226,7 @@ impl App {
     // ------------------------------------------------------------ render scheduling
 
     fn renders(&mut self, ctx: &Context) {
+        let ppp = ctx.pixels_per_point();
         let now = ctx.input(|i| i.time);
         let settled = self.anim.is_none() && now - self.settle_t > 0.1;
         let mut tiles = vec![];
@@ -1882,8 +2246,8 @@ impl App {
                 continue;
             }
             let (pw, ph) = self.disp(pg);
-            let sc = self.level as f32 / 1000.0;
-            let (fw, fh) = ((pw * sc).ceil(), (ph * sc).ceil());
+            let fw = self.page_px(pg, self.level, ppp) as f32;
+            let fh = (ph * fw / pw).round().max(1.0);
             let k = r.width() / fw;
             let vr = r.intersect(margin);
             if vr.width() <= 0.0 || vr.height() <= 0.0 {
@@ -1895,7 +2259,7 @@ impl App {
             let ty1 = (((vr.max.y - r.min.y) / k - 0.01) / TILE as f32).floor().min((fh / TILE as f32).ceil() - 1.0) as i32;
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    let key = TileKey { src: s as u32, idx: idx as u32, rot: pg.rot, level: self.level, tx: tx as u16, ty: ty as u16 };
+                    let key = TileKey { src: s as u32, idx: idx as u32, rot: pg.rot, level: fw as u32, tx: tx as u16, ty: ty as u16 };
                     if self.tiles.contains_key(&key) || busy.contains(&key) {
                         continue;
                     }
@@ -1918,8 +2282,7 @@ impl App {
         self.eng.want(tiles, thumbs);
         // evict old textures
         if self.tiles.len() > 160 {
-            let keep = (self.level, self.prev_level);
-            let mut v: Vec<(u64, TileKey)> = self.tiles.iter().map(|(k, t)| (if k.level == keep.0 { t.used + 1_000_000 } else { t.used }, *k)).collect();
+            let mut v: Vec<(u64, TileKey)> = self.tiles.iter().map(|(k, t)| (t.used, *k)).collect();
             v.sort();
             for (_, k) in v.iter().take(self.tiles.len() - 140) {
                 self.tiles.remove(k);
@@ -1948,4 +2311,40 @@ fn sanitize(s: &str) -> String {
     } else {
         t
     }
+}
+
+/// Points along a rounded rectangle's outline (closed), for dashed borders.
+fn rounded_outline(r: Rect, rad: f32) -> Vec<Pos2> {
+    let mut pts = vec![];
+    let corners = [(r.right_top() + vec2(-rad, rad), -90.0f32), (r.right_bottom() + vec2(-rad, -rad), 0.0), (r.left_bottom() + vec2(rad, -rad), 90.0), (r.left_top() + vec2(rad, rad), 180.0)];
+    for (c, a0) in corners {
+        for k in 0..=8 {
+            let a = (a0 + k as f32 * 11.25).to_radians();
+            pts.push(c + vec2(a.cos(), a.sin()) * rad);
+        }
+    }
+    pts.push(pts[0]);
+    pts
+}
+
+/// The loading shimmer: a faint band sweeping across a page that hasn't rendered yet.
+fn shimmer(p: &Painter, r: Rect, now: f64) {
+    let phase = ((now % 1.4) / 1.4) as f32;
+    let w = r.width() * 0.45;
+    let cx = r.max.x + w - (r.width() + 2.0 * w) * phase;
+    let mut mesh = egui::epaint::Mesh::default();
+    let clear = Color32::TRANSPARENT;
+    let tint = Color32::from_black_alpha(9);
+    let xs = [(cx - w / 2.0, clear), (cx, tint), (cx + w / 2.0, clear)];
+    for (k, (x, c)) in xs.iter().enumerate() {
+        let x = x.clamp(r.min.x, r.max.x);
+        mesh.colored_vertex(pos2(x, r.min.y), *c);
+        mesh.colored_vertex(pos2(x, r.max.y), *c);
+        if k > 0 {
+            let i = (k as u32) * 2;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    p.add(mesh);
 }

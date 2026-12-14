@@ -1,6 +1,7 @@
 //! The Previ window: viewer, sidebar, edit mode, find, export and dialogs.
 use crate::engine::{self, Engine, Ev, ExportFormat, PageGeom, Req, ThumbKey, TileKey, TILE};
 use crate::model::{self, Mark, Page, Rgba};
+use crate::multiply;
 use crate::theme::{self, ease, icon, Ic, Pal};
 use egui::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -90,6 +91,8 @@ struct Find {
     /// page id, all rects on the page, rects of the current hit
     rects: Option<(u64, Vec<[f32; 4]>, Vec<[f32; 4]>)>,
     want_jump: bool,
+    pulse: f64,
+    shake: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -209,6 +212,12 @@ pub struct App {
     edit_created: bool,
     side_thumb_wants: Vec<ThumbKey>,
     side_reveal_pending: Option<usize>,
+    top_extra: f32,
+    start_t: f64,
+    title: String,
+    chars: HashMap<(usize, usize), Vec<[f32; 4]>>,
+    chars_req: HashSet<(usize, usize)>,
+    doc_t0: f64,
 }
 
 impl App {
@@ -281,6 +290,12 @@ impl App {
             edit_created: false,
             side_thumb_wants: vec![],
             side_reveal_pending: None,
+            top_extra: 0.0,
+            start_t: -1.0,
+            title: String::new(),
+            chars: HashMap::new(),
+            chars_req: HashSet::new(),
+            doc_t0: -10.0,
         };
         if !files.is_empty() {
             app.open_paths(files, None, true, false);
@@ -338,8 +353,15 @@ impl App {
     /// Page rectangles in content space (logical px), snapped to device pixels.
     fn layout(&self, z: f32, ppp: f32) -> (Vec<Rect>, Vec2) {
         let vw = self.view.width().max(100.0);
+        let vh = self.view.height().max(100.0);
         let snap = |v: f32| (v * ppp).round() / ppp;
-        let mut y = PAD;
+        // enough room above the first page and below the last one that either can sit in the
+        // middle of the view, so zooming always shrinks towards the centre
+        let first_h = self.pages.first().map(|p| self.disp(p).1 * z * PX).unwrap_or(0.0);
+        let last_h = self.pages.last().map(|p| self.disp(p).1 * z * PX).unwrap_or(0.0);
+        let top = (PAD + self.top_extra).max((vh - first_h) / 2.0);
+        let bottom = (vh * 0.45).max((vh - last_h) / 2.0);
+        let mut y = top;
         let mut maxw: f32 = 0.0;
         let mut out = Vec::with_capacity(self.pages.len());
         for pg in &self.pages {
@@ -350,8 +372,14 @@ impl App {
             out.push(Rect::from_min_size(pos2(x, snap(y)), vec2(w, h)));
             y += h + GAP;
         }
-        let total = vec2((maxw + 2.0 * PAD).max(vw), y - GAP + self.view.height() * 0.45);
+        let total = vec2((maxw + 2.0 * PAD).max(vw), y - GAP + bottom);
         (out, total)
+    }
+    /// A page's width in device pixels at render level `lv` (zoom × 100 000), computed exactly
+    /// like `layout` so tiles and the drawn page agree to the pixel.
+    fn page_px(&self, pg: &Page, lv: u32, ppp: f32) -> u32 {
+        let (w, _) = self.disp(pg);
+        ((w * (lv as f32 / 1e5) * PX) * ppp).round().max(1.0) as u32
     }
     fn page_at(rects: &[Rect], y: f32) -> usize {
         let i = rects.partition_point(|r| r.min.y <= y);
@@ -380,6 +408,8 @@ impl App {
                 self.scroll = vec2(px - a.vx, py - a.vy);
             }
         }
+        // keep the page centred horizontally
+        self.scroll.x = ((total.x - self.view.width()) / 2.0).max(0.0);
         self.clamp_scroll(total);
         self.scroll = (self.scroll * ppp).round() / ppp;
     }
@@ -426,7 +456,9 @@ impl App {
         let (rects, _) = self.layout(self.zoom, ppp);
         let a = rects.get(self.cur).map(|r| {
             let top = r.min.y - self.scroll.y;
-            if f == Fit::Page || top >= -4.0 {
+            if f == Fit::Page {
+                Anchor { page: self.cur, fx: 0.5, fy: 0.5, vx: self.view.width() / 2.0, vy: self.view.height() / 2.0 }
+            } else if top >= -4.0 {
                 Anchor { page: self.cur, fx: 0.5, fy: 0.0, vx: self.view.width() / 2.0, vy: 20.0 }
             } else {
                 self.anchor_at(&rects, self.view.width() / 2.0, self.view.height() / 2.0).unwrap()
@@ -577,6 +609,7 @@ impl App {
             self.zoom = self.fit_value(Fit::Page);
             self.anim = None;
             self.settle_t = 0.0;
+            self.doc_t0 = ctx.input(|i| i.time);
         } else {
             self.toast(ctx, format!("Added {n} page{}", if n > 1 { "s" } else { "" }));
         }
@@ -698,6 +731,59 @@ impl App {
             }
         }
         None
+    }
+    /// Asks the engine for a page's character boxes (once), for highlights that follow text.
+    fn want_chars(&mut self, pg: &Page) {
+        if let Some((s, i)) = pg.src {
+            if !self.chars.contains_key(&(s, i)) && self.chars_req.insert((s, i)) {
+                self.eng.send(Req::Chars { src: s, idx: i });
+            }
+        }
+    }
+    /// The text between two points on a page, as one rectangle per line, or None when the drag
+    /// didn't start on text (then the highlight is a plain rectangle).
+    fn text_span(&self, pg: &Page, a: [f32; 2], b: [f32; 2]) -> Option<Vec<[f32; 4]>> {
+        let (s, i) = pg.src?;
+        let boxes = self.chars.get(&(s, i))?;
+        let near = |q: [f32; 2]| -> Option<(usize, f32)> {
+            boxes
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r[2] > 0.0 && r[3] > 0.0)
+                .map(|(k, r)| {
+                    let dx = (r[0] - q[0]).max(q[0] - (r[0] + r[2])).max(0.0);
+                    let dy = (r[1] - q[1]).max(q[1] - (r[1] + r[3])).max(0.0);
+                    (k, dx + dy * 4.0)
+                })
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+        };
+        let (ia, da) = near(a)?;
+        if da > 6.0 {
+            return None;
+        }
+        let (ib, _) = near(b)?;
+        let (lo, hi) = (ia.min(ib), ia.max(ib));
+        let mut out: Vec<[f32; 4]> = vec![];
+        let mut cur: Option<[f32; 4]> = None;
+        for r in &boxes[lo..=hi] {
+            if r[2] <= 0.0 || r[3] <= 0.0 {
+                continue;
+            }
+            cur = match cur {
+                Some(c) if (c[1] + c[3] / 2.0 - (r[1] + r[3] / 2.0)).abs() < c[3].max(r[3]) * 0.5 => {
+                    let x = c[0].min(r[0]);
+                    let y = c[1].min(r[1]);
+                    Some([x, y, (c[0] + c[2]).max(r[0] + r[2]) - x, (c[1] + c[3]).max(r[1] + r[3]) - y])
+                }
+                Some(c) => {
+                    out.push(c);
+                    Some(*r)
+                }
+                None => Some(*r),
+            };
+        }
+        out.extend(cur);
+        (!out.is_empty()).then_some(out)
     }
     fn start_editing(&mut self, pid: u64, mid: u64) {
         if let Some(Mark::Text { text, .. }) = self.mark(pid, mid) {
@@ -905,11 +991,16 @@ impl App {
                 Ev::Rects { tag, rects } => {
                     if tag == self.find.tag {
                         if let Some(h) = self.find.hits.get(self.find.cur) {
+                            // first group is the current match, the rest are the page's other matches
                             let cur = rects.first().cloned().unwrap_or_default();
-                            let all = rects.into_iter().flatten().collect();
+                            let all = rects.into_iter().skip(1).flatten().collect();
                             self.find.rects = Some((h.pid, all, cur));
+                            self.find.pulse = ctx.input(|i| i.time);
                         }
                     }
+                }
+                Ev::Chars { src, idx, boxes } => {
+                    self.chars.insert((src, idx), boxes);
                 }
                 Ev::Progress { id, f, label } => {
                     if id == self.export_id {

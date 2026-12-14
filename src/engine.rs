@@ -351,6 +351,8 @@ pub enum Req {
     Open { id: u64, name: String, bytes: Arc<Vec<u8>> },
     Close { src: usize },
     Rects { tag: u64, src: usize, idx: usize, ranges: Vec<(usize, usize)> },
+    /// Every character's box on a page, for snapping highlights to text.
+    Chars { src: usize, idx: usize },
     Export { id: u64, files: Vec<(PathBuf, Vec<Page>)>, format: ExportFormat },
 }
 
@@ -367,6 +369,8 @@ pub enum Ev {
     Thumb { key: ThumbKey, w: usize, h: usize, rgba: Vec<u8> },
     Text { src: usize, idx: usize, text: Vec<char> },
     Rects { tag: u64, rects: Vec<Vec<[f32; 4]>> },
+    /// Character boxes in page space, in reading order (zero-size for characters without a box).
+    Chars { src: usize, idx: usize, boxes: Vec<[f32; 4]> },
     Progress { id: u64, f: f32, label: String },
     Exported { id: u64, res: Result<usize, String> },
 }
@@ -442,8 +446,12 @@ enum Job {
 fn worker(p: &'static Pdfium, sh: Arc<(Mutex<Wants>, Condvar)>, tx: Sender<Ev>, wake: impl Fn()) {
     let mut sources: Vec<Option<Source>> = vec![];
     let send = |e: Ev| {
+        // background text indexing doesn't need a redraw; the UI picks it up with the next frame
+        let quiet = matches!(e, Ev::Text { .. });
         let _ = tx.send(e);
-        wake();
+        if !quiet {
+            wake();
+        }
     };
     loop {
         let job = {
@@ -471,9 +479,11 @@ fn worker(p: &'static Pdfium, sh: Arc<(Mutex<Wants>, Condvar)>, tx: Sender<Ev>, 
             Job::Tile(k) => {
                 if let Some(Some(src)) = sources.get_mut(k.src as usize) {
                     if let Some(g) = src.raw.geom(p, k.idx as usize) {
-                        let s = k.level as f32 / 1000.0;
+                        // `level` is the page's exact on-screen width in device pixels, so a settled
+                        // page is drawn 1:1 with no resampling.
                         let (pw, ph) = if k.rot % 180 == 90 { (g.h, g.w) } else { (g.w, g.h) };
-                        let (fw, fh) = ((pw * s).ceil() as i32, (ph * s).ceil() as i32);
+                        let s = k.level as f32 / pw;
+                        let (fw, fh) = (k.level as i32, (ph * s).round().max(1.0) as i32);
                         let (x, y) = (k.tx as i32 * TILE, k.ty as i32 * TILE);
                         let (w, h) = ((fw - x).min(TILE), (fh - y).min(TILE));
                         if w > 0 && h > 0 {
@@ -527,6 +537,10 @@ fn worker(p: &'static Pdfium, sh: Arc<(Mutex<Wants>, Condvar)>, tx: Sender<Ev>, 
             Job::Req(Req::Rects { tag, src, idx, ranges }) => {
                 let rects = char_rects(p, &mut sources, src, idx, &ranges).unwrap_or_default();
                 send(Ev::Rects { tag, rects });
+            }
+            Job::Req(Req::Chars { src, idx }) => {
+                let boxes = char_boxes(p, &mut sources, src, idx).unwrap_or_default();
+                send(Ev::Chars { src, idx, boxes });
             }
             Job::Req(Req::Export { id, files, format }) => {
                 let n = files.len();
@@ -601,6 +615,27 @@ fn page_text(p: &'static Pdfium, sources: &mut [Option<Source>], s: usize, i: us
     let page = doc.pages().get(i as u16).ok()?;
     let t = page.text().ok()?;
     Some(t.all().chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect())
+}
+
+fn char_boxes(p: &'static Pdfium, sources: &mut [Option<Source>], s: usize, i: usize) -> Option<Vec<[f32; 4]>> {
+    let g = sources.get_mut(s)?.as_mut()?.raw.geom(p, i)?;
+    let doc = high(p, sources, s)?;
+    let page = doc.pages().get(i as u16).ok()?;
+    let text = page.text().ok()?;
+    let chars = text.chars();
+    let mut out = Vec::with_capacity(chars.len());
+    for ch in chars.iter() {
+        let b = match (ch.unicode_char(), ch.loose_bounds()) {
+            (Some(c), Ok(b)) if !c.is_control() => {
+                let (x0, y0) = g.from_user(b.left().value, b.top().value);
+                let (x1, y1) = g.from_user(b.right().value, b.bottom().value);
+                [x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs()]
+            }
+            _ => [0.0; 4],
+        };
+        out.push(b);
+    }
+    Some(out)
 }
 
 fn char_rects(p: &'static Pdfium, sources: &mut [Option<Source>], s: usize, i: usize, ranges: &[(usize, usize)]) -> Option<Vec<Vec<[f32; 4]>>> {
