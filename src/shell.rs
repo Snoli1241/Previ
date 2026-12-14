@@ -1,6 +1,29 @@
 //! Registers Previ in Windows "Open with" for .pdf files (per user, no admin rights).
 //! Runs from Velopack's install/update hooks; does nothing on other platforms.
 
+/// The PDF file-type icon shipped next to previ.exe. Its name changes when the artwork does, so
+/// Windows' icon cache can't keep showing the old picture.
+pub const FILE_ICON: &str = "previ-pdf-v2.ico";
+
+/// Installed copies: make sure Windows points at this version's icon (repairs a missed update
+/// hook or a stale association), without touching anything when it's already right.
+#[cfg(windows)]
+pub fn ensure_registered() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let Ok(exe) = std::env::current_exe() else { return };
+    if !exe.to_string_lossy().to_ascii_lowercase().contains("\\current\\") {
+        return; // a dev build or portable copy: leave the system alone
+    }
+    let want = exe.with_file_name(FILE_ICON);
+    let now: Option<String> = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Classes\Previ.PDF\DefaultIcon").and_then(|k| k.get_value("")).ok();
+    if now.as_deref() != Some(&format!("{},0", want.display())) {
+        register();
+    }
+}
+#[cfg(not(windows))]
+pub fn ensure_registered() {}
+
 #[cfg(windows)]
 pub fn register() {
     use winreg::enums::HKEY_CURRENT_USER;
@@ -13,7 +36,7 @@ pub fn register() {
         prog.set_value("", &"PDF Document")?;
         // PDFs that open with Previ show a page with the Previ logo (pdf-file.ico ships next to
         // previ.exe); fall back to the app icon if it's missing
-        let file_icon = std::path::Path::new(&exe).with_file_name("pdf-file.ico");
+        let file_icon = std::path::Path::new(&exe).with_file_name(FILE_ICON);
         let (icon, _) = prog.create_subkey("DefaultIcon")?;
         if file_icon.exists() {
             icon.set_value("", &format!("{},0", file_icon.display()))?;

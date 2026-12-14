@@ -769,6 +769,11 @@ impl App {
         SidePanel::left("side").exact_width(w).resizable(false).show_separator_line(false).frame(Frame::NONE.fill(pal.panel)).show(ctx, |ui| {
             let full = ui.max_rect();
             ui.painter().vline(full.max.x - 0.5, full.y_range(), Stroke::new(1.0, pal.line.gamma_multiply(t)));
+            // the panel takes exactly the animated width; its contents are laid out at full width
+            // in their own area and simply clipped, so they can't force the panel wider
+            ui.expand_to_include_rect(full);
+            let mut inner = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(full.min, vec2(196.0, full.height()))));
+            let ui = &mut inner;
             ui.multiply_opacity(t);
             ui.set_clip_rect(full);
             // header: "Pages" and the count
@@ -1266,11 +1271,22 @@ impl App {
             }
             ctx.request_repaint();
         }
-        if resized && self.anim.is_none() {
-            if let Some(f) = self.fit {
-                let z = self.fit_value(f);
-                if (z - self.zoom).abs() > 1e-4 {
+        // While the view is changing size (sidebar sliding, window being resized) the zoom holds
+        // still and the page just glides to stay centred, staying sharp. Once the size settles,
+        // the fit eases to its new value in one smooth step.
+        let first_layout = self.level == 0;
+        if resized {
+            self.resize_t = now;
+        }
+        if let (Some(f), None) = (self.fit, &self.anim) {
+            let z = self.fit_value(f);
+            if (z - self.zoom).abs() > 1e-3 {
+                if first_layout {
                     self.do_fit(&ctx, f, false);
+                } else if now - self.resize_t > 0.05 {
+                    self.do_fit(&ctx, f, true);
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
                 }
             }
         }
@@ -1475,6 +1491,11 @@ impl App {
         for k in touched_thumbs {
             if let Some(t) = self.thumbs.get_mut(&k) {
                 t.used = self.frame;
+            }
+        }
+        if cfg!(debug_assertions) && std::env::var_os("PREVI_TRACE").is_some() {
+            if let Some((_, r)) = visible.first() {
+                eprintln!("TRACE t={:.3} zoom={:.4} x={:.1} w={:.1} view_w={:.1}", now, self.zoom, r.min.x, r.width(), rect.width());
             }
         }
         self.visible = visible.iter().map(|(i, r)| (*i, *r)).collect();

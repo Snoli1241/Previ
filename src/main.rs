@@ -15,6 +15,7 @@ fn main() -> eframe::Result<()> {
     }
     velo.run();
 
+    std::thread::spawn(previ::shell::ensure_registered);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let new_window = args.iter().any(|a| a == "--new-window");
     let files: Vec<PathBuf> = args.iter().filter(|a| a.to_lowercase().ends_with(".pdf")).map(PathBuf::from).filter(|p| p.is_file()).collect();

@@ -387,6 +387,7 @@ pub struct App {
     geom_dirty_t: f64,
     vis_since: HashMap<u64, f64>,
     upd_pill: Option<(String, f32)>,
+    resize_t: f64,
 }
 
 impl App {
@@ -507,6 +508,7 @@ impl App {
             geom_dirty_t: 0.0,
             vis_since: HashMap::new(),
             upd_pill: None,
+            resize_t: 0.0,
             upd_status: if crate::updates::update_url().is_some() { UpdStatus::Checking } else { UpdStatus::DevBuild },
             doc_t0: -10.0,
         };
