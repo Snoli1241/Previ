@@ -59,7 +59,7 @@ This downloads the PDF engine (`pdfium.dll`), builds an optimised `previ.exe` an
 .\scripts\release.ps1 0.2.0
 ```
 
-That bumps the version, tags it and pushes. GitHub Actions then builds the installer and publishes the release, and every installed copy picks up the update on its next start. No signing keys or secrets are needed: the workflow only uses GitHub's built-in token.
+That bumps the version in `Cargo.toml` and pushes. Whenever that version changes on `main`, GitHub Actions builds the installer and publishes the release, and every installed copy picks up the update on its next start. No signing keys or secrets are needed: the workflow only uses GitHub's built-in token.
 
 ## How it's built
 

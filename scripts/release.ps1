@@ -1,4 +1,4 @@
-# Publishes a new version: bumps the version in Cargo.toml, commits, tags and pushes.
+# Publishes a new version: bumps the version in Cargo.toml, commits and pushes.
 # GitHub Actions then builds the installer and every installed copy of Previ updates itself.
 #   .\scripts\release.ps1 0.2.0
 param([Parameter(Mandatory = $true)][string]$Version)
@@ -12,7 +12,5 @@ Set-Content Cargo.toml $toml -NoNewline
 cargo update -p previ --offline 2>$null
 git add Cargo.toml Cargo.lock
 git commit -m "Release v$Version"
-git tag "v$Version"
 git push
-git push origin "v$Version"
 Write-Host "Pushed v$Version. The installer will appear under Releases in a few minutes." -ForegroundColor Green

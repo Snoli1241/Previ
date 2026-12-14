@@ -1,9 +1,16 @@
 name: Release
 
+# Runs when the version in Cargo.toml changes on main (or by hand from the Actions tab).
+# If that version is already released, it does nothing.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: ["Cargo.toml", ".github/workflows/release.yml"]
   workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -23,13 +30,25 @@ jobs:
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      - name: Already released?
+        id: exists
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "v${{ steps.v.outputs.version }}" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) { "skip=true" >> $env:GITHUB_OUTPUT; Write-Host "v${{ steps.v.outputs.version }} is already released." } else { "skip=false" >> $env:GITHUB_OUTPUT }
+          exit 0
+
       - name: Build
+        if: steps.exists.outputs.skip != 'true'
         env:
           # Installed copies check this address for updates.
           PREVI_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download
         run: cargo build --release --locked
 
       - name: Gather files
+        if: steps.exists.outputs.skip != 'true'
         shell: pwsh
         run: |
           Invoke-WebRequest "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8076/pdfium-win-x64.tgz" -OutFile pdfium.tgz
@@ -40,6 +59,7 @@ jobs:
           Copy-Item LICENSE publish/
 
       - name: Package and publish
+        if: steps.exists.outputs.skip != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
