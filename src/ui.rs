@@ -99,7 +99,8 @@ fn btn_motion(ui: &Ui, resp: &Response, enabled: bool) -> (f32, f32, f32, bool) 
     let hov = enabled && resp.hovered();
     let down = enabled && resp.is_pointer_button_down_on();
     let h = theme::anim(ctx, resp.id.with("h"), if hov { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
-    let press = theme::anim(ctx, resp.id.with("p"), if down { 0.96 } else { 1.0 }, 0.12, theme::ease_out);
+    // press: a quick dip, then a springy return when you let go
+    let press = if down { theme::anim(ctx, resp.id.with("p"), 0.95, 0.08, theme::ease_out) } else { theme::anim(ctx, resp.id.with("p"), 1.0, 0.38, theme::spring) };
     let isc = theme::anim(ctx, resp.id.with("i"), if hov { 1.08 } else { 1.0 }, 0.25, theme::spring);
     (h, press, isc, down)
 }
@@ -171,7 +172,7 @@ fn tbtn(ui: &mut Ui, pal: &Pal, ic: Option<Ic>, text: &str, kind: Btn, enabled: 
         }
         Btn::Ghost => {
             let base = if down { pal.press } else { theme::lerp_c(Color32::TRANSPARENT, pal.hover, h) };
-            (theme::lerp_c(base, pal.ink, ink), Stroke::new(1.0, theme::lerp_c(pal.line2, pal.ink, ink)), theme::lerp_c(pal.ink, pal.bg, ink))
+            (theme::lerp_c(base, pal.ink, ink), Stroke::new(1.0, theme::lerp_c(theme::lerp_c(pal.faint.gamma_multiply(0.45), pal.faint, h), pal.ink, ink)), theme::lerp_c(pal.ink, pal.bg, ink))
         }
         Btn::Plain => (if down { pal.press } else { theme::lerp_c(Color32::TRANSPARENT, pal.hover, h) }, Stroke::NONE, pal.ink),
     };
@@ -222,6 +223,69 @@ fn dialog_motion(ctx: &Context, id: Id) {
 fn dialog_closed(ctx: &Context, id: Id) {
     theme::anim_reset(ctx, id.with("open"));
     theme::anim_reset(ctx, id.with("fade"));
+}
+
+/// A row of option chips with one accent highlight that springs to the chosen one (like a
+/// segmented control). Returns the index clicked, if any.
+fn chip_group(ui: &mut Ui, pal: &Pal, gid: Id, items: &[(String, bool)], selected: usize) -> Option<usize> {
+    let ctx = ui.ctx().clone();
+    let bg = ui.painter().add(Shape::Noop);
+    let mut rects = vec![];
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (k, (text, enabled)) in items.iter().enumerate() {
+            let on = k == selected;
+            let font = FontId::new(13.0, FontFamily::Name("medium".into()));
+            let g = ui.painter().layout_no_wrap(text.clone(), font, pal.ink);
+            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 32.0), if *enabled { Sense::click() } else { Sense::hover() });
+            let (h, press, _, _) = btn_motion(ui, &resp, *enabled);
+            let t = theme::anim(&ctx, resp.id.with("on"), if on { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+            let cr = Rect::from_center_size(r.center(), r.size() * press);
+            // quiet outline, brighter on hover; the chosen one is outlined by the sliding highlight
+            let stroke = theme::lerp_c(pal.faint.gamma_multiply(0.45), pal.faint, h).gamma_multiply(1.0 - t);
+            ui.painter().rect_stroke(cr, 9.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
+            let fc = if !*enabled { pal.faint.gamma_multiply(0.6) } else { theme::lerp_c(theme::lerp_c(pal.mute, pal.ink, h), pal.acc, t) };
+            if (press - 1.0).abs() < 0.001 {
+                ui.painter().galley(cr.center() - g.size() / 2.0, g, fc);
+            } else {
+                ui.painter().text(cr.center(), Align2::CENTER_CENTER, text, FontId::new(13.0 * press, FontFamily::Name("medium".into())), fc);
+            }
+            if *enabled && resp.clicked() {
+                clicked = Some(k);
+            }
+            rects.push((r, press));
+        }
+    });
+    if let (Some(&(target, press)), Some(&(first, _))) = (rects.get(selected), rects.first()) {
+        // animate relative to the group, so the highlight only travels when the choice changes,
+        // and moves together with its chips when the dialog grows or shrinks
+        let origin = first.min;
+        let dx = theme::anim(&ctx, gid.with("x"), target.min.x - origin.x, 0.32, theme::spring);
+        let dy = theme::anim(&ctx, gid.with("y"), target.min.y - origin.y, 0.32, theme::spring);
+        let w = theme::anim(&ctx, gid.with("w"), target.width(), 0.32, theme::spring);
+        let r = Rect::from_min_size(origin + vec2(dx, dy), vec2(w, target.height()));
+        let r = Rect::from_center_size(r.center(), r.size() * press);
+        ui.painter().set(bg, Shape::Vec(vec![
+            Shape::rect_filled(r, 9.0, pal.acc_soft),
+            Shape::Rect(egui::epaint::RectShape::stroke(r, 9.0, Stroke::new(1.0, pal.acc), StrokeKind::Inside)),
+        ]));
+    }
+    clicked
+}
+
+/// Shows `add` in a strip that eases open (and closed) instead of popping in.
+fn reveal<R>(ui: &mut Ui, id: Id, show: bool, height: f32, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let t = theme::anim(ui.ctx(), id, if show { 1.0 } else { 0.0 }, 0.28, theme::ease_out);
+    if t <= 0.001 {
+        return None;
+    }
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, (height * t).round()), Sense::hover());
+    let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(r.min + vec2(0.0, -6.0 * (1.0 - t)), vec2(w, height))));
+    child.set_clip_rect(r.expand2(vec2(4.0, 0.0)).intersect(ui.clip_rect()));
+    child.multiply_opacity(t);
+    Some(add(&mut child))
 }
 
 /// A keyboard key chip, like the web version's <kbd>.
@@ -1199,6 +1263,8 @@ impl App {
             Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line2)).corner_radius(12).inner_margin(Margin::same(5)).shadow(egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(if pal.dark { 150 } else { 50 }) }).show(ui, |ui| {
                 ui.set_width(w - 10.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let hl = ui.painter().add(Shape::Noop);
+                let mut hovered_r: Option<(Rect, bool)> = None;
                 for (k, it) in m.items.iter().enumerate() {
                     let Some(act) = it.act else {
                         let (r, _) = ui.allocate_exact_size(vec2(w - 10.0, 9.0), Sense::hover());
@@ -1206,10 +1272,10 @@ impl App {
                         continue;
                     };
                     let (r, resp) = ui.allocate_exact_size(vec2(w - 10.0, 32.0), if it.disabled { Sense::hover() } else { Sense::click() });
-                    let h = theme::anim(ctx, Id::new(("mi", k)), if resp.hovered() && !it.disabled { 1.0 } else { 0.0 }, 0.12, theme::ease_out);
                     let danger = Color32::from_rgb(229, 72, 77);
-                    let hover_bg = if it.danger { danger.gamma_multiply(0.08) } else { pal.hover };
-                    ui.painter().rect_filled(r, 7.0, theme::lerp_c(Color32::TRANSPARENT, hover_bg, h));
+                    if resp.hovered() && !it.disabled {
+                        hovered_r = Some((r, it.danger));
+                    }
                     let op = if it.disabled { 0.35 } else { 1.0 };
                     let c = if it.danger { danger } else { pal.ink };
                     ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, &it.label, font.clone(), c.gamma_multiply(op));
@@ -1219,6 +1285,16 @@ impl App {
                     if resp.clicked() {
                         chosen = Some(act);
                     }
+                }
+                // the hover highlight glides from item to item
+                let vis = theme::anim(ctx, Id::new("menu_hl_vis"), if hovered_r.is_some() { 1.0 } else { 0.0 }, 0.12, theme::ease_out);
+                if let Some((r, danger)) = hovered_r {
+                    let y = theme::anim(ctx, Id::new("menu_hl_y"), r.min.y, 0.18, theme::ease_out);
+                    if vis < 0.05 {
+                        theme::anim_set(ctx, Id::new("menu_hl_y"), r.min.y);
+                    }
+                    let c = if danger { Color32::from_rgb(229, 72, 77).gamma_multiply(0.1) } else { pal.hover };
+                    ui.painter().set(hl, Shape::rect_filled(Rect::from_min_size(pos2(r.min.x, y), r.size()), 7.0, c.gamma_multiply(vis)));
                 }
             });
         });
@@ -2566,59 +2642,49 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            let chip = |ui: &mut Ui, on: bool, text: &str, enabled: bool| -> bool {
-                let font = FontId::new(13.0, FontFamily::Name("medium".into()));
-                let g = ui.painter().layout_no_wrap(text.to_string(), font, pal.ink);
-                let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
-                let t = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.15);
-                let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && enabled, 0.12);
-                let stroke = theme::lerp_c(theme::lerp_c(pal.line, pal.faint, h), pal.acc, t);
-                ui.painter().rect(r, 9.0, theme::lerp_c(Color32::TRANSPARENT, pal.acc_soft, t), Stroke::new(1.0, stroke), StrokeKind::Inside);
-                let fc = if !enabled { pal.faint } else { theme::lerp_c(theme::lerp_c(pal.mute, pal.ink, h), pal.acc, t) };
-                ui.painter().galley(r.center() - g.size() / 2.0, g, fc);
-                enabled && resp.clicked()
-            };
             let section = |ui: &mut Ui, t: &str| {
-                ui.add_space(6.0);
-                ui.label(RichText::new(t).size(12.0).color(pal.mute));
+                ui.add_space(8.0);
+                ui.label(RichText::new(t).font(FontId::new(12.0, FontFamily::Name("medium".into()))).color(pal.mute));
+                ui.add_space(2.0);
             };
             section(ui, "Pages");
-            ui.horizontal_wrapped(|ui| {
-                if chip(ui, d.pages == PagesSel::All, "All", true) {
-                    d.pages = PagesSel::All;
-                }
-                let sl = if self.sel.is_empty() { "Selected".to_string() } else { format!("Selected ({})", self.sel.len()) };
-                if chip(ui, d.pages == PagesSel::Selected, &sl, !self.sel.is_empty()) {
-                    d.pages = PagesSel::Selected;
-                }
-                if chip(ui, d.pages == PagesSel::Custom, "Custom range", true) {
-                    d.pages = PagesSel::Custom;
+            let sl = if self.sel.is_empty() { "Selected".to_string() } else { format!("Selected ({})", self.sel.len()) };
+            let sel_i = match d.pages { PagesSel::All => 0, PagesSel::Selected => 1, PagesSel::Custom => 2 };
+            if let Some(k) = chip_group(ui, pal, did.with("g_pages"), &[("All".into(), true), (sl, !self.sel.is_empty()), ("Custom range".into(), true)], sel_i) {
+                d.pages = [PagesSel::All, PagesSel::Selected, PagesSel::Custom][k];
+                if k == 2 {
                     d.focus_custom = true;
                 }
-            });
-            if d.pages == PagesSel::Custom {
+            }
+            let custom_on = d.pages == PagesSel::Custom;
+            reveal(ui, did.with("r_custom"), custom_on, 46.0, |ui| {
+                ui.add_space(8.0);
                 let (r, bad) = Self::parse_ranges(&d.custom, self.pages.len());
                 ui.horizontal(|ui| {
-                    let te = Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, if bad { pal.danger } else { pal.line })).corner_radius(9).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    let te = Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, if bad { pal.danger } else { pal.line2 })).corner_radius(9).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                         ui.add(TextEdit::singleline(&mut d.custom).hint_text("e.g. 1-3, 7, 10-").desired_width(300.0).frame(false))
                     });
-                    if d.focus_custom {
+                    let foc = theme::anim(ui.ctx(), did.with("f_custom"), if te.inner.has_focus() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                    if foc > 0.01 && !bad {
+                        ui.painter().rect_stroke(te.response.rect.expand(1.5), 10.5, Stroke::new(3.0, pal.acc_soft.gamma_multiply(foc)), StrokeKind::Outside);
+                        ui.painter().rect_stroke(te.response.rect, 9.0, Stroke::new(1.0, pal.acc.gamma_multiply(foc)), StrokeKind::Inside);
+                    }
+                    if d.focus_custom && custom_on {
                         te.inner.request_focus();
                         d.focus_custom = false;
                     }
                     let n: usize = r.iter().map(|x| x.1.len()).sum();
                     ui.label(RichText::new(if bad { "Check the range".to_string() } else { format!("{n} page{}", if n == 1 { "" } else { "s" }) }).size(12.0).color(if bad { pal.danger } else { pal.faint }));
                 });
-            }
-            if d.fmt == Fmt::Pdf {
+            });
+            let pdf_t = theme::anim(ctx, did.with("pdf_t"), if d.fmt == Fmt::Pdf { 1.0 } else { 0.0 }, 0.28, theme::ease_out);
+            reveal(ui, did.with("r_split"), d.fmt == Fmt::Pdf, 128.0, |ui| {
                 section(ui, "Split into");
-                ui.horizontal_wrapped(|ui| {
-                    for (s, t, en) in [(Split::One, "One file", true), (Split::Ranges, "File per range", true), (Split::Every, "Every N pages", true), (Split::Chapters, "File per chapter", has_ch), (Split::Single, "File per page", true)] {
-                        if chip(ui, d.split == s, t, en) {
-                            d.split = s;
-                        }
-                    }
-                });
+                let splits = [(Split::One, "One file", true), (Split::Ranges, "File per range", true), (Split::Every, "Every N pages", true), (Split::Chapters, "File per chapter", has_ch), (Split::Single, "File per page", true)];
+                let cur = splits.iter().position(|s| s.0 == d.split).unwrap_or(0);
+                if let Some(k) = chip_group(ui, pal, did.with("g_split"), &splits.iter().map(|s| (s.1.to_string(), s.2)).collect::<Vec<_>>(), cur) {
+                    d.split = splits[k].0;
+                }
                 let hint = match d.split {
                     Split::One => "Everything goes into a single PDF.",
                     Split::Ranges if d.pages == PagesSel::Custom => "Each range you type becomes its own PDF: \"1-3, 7-9\" gives two files.",
@@ -2627,34 +2693,37 @@ impl App {
                     Split::Chapters => "Uses the PDF's bookmarks: one file per top-level chapter.",
                     Split::Single => "Every page becomes its own PDF.",
                 };
+                ui.add_space(2.0);
                 ui.label(RichText::new(hint).size(12.0).color(pal.faint));
-                if d.split == Split::Every {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Pages per file").size(12.0).color(pal.mute));
-                        Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, pal.line)).corner_radius(9).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                            ui.add(TextEdit::singleline(&mut d.every).desired_width(48.0).frame(false));
-                        });
-                    });
-                }
-            }
-            section(ui, "Format");
-            ui.horizontal_wrapped(|ui| {
-                for (f, t) in [(Fmt::Pdf, "PDF"), (Fmt::Png, "PNG images"), (Fmt::Jpg, "JPG images")] {
-                    if chip(ui, d.fmt == f, t, true) {
-                        d.fmt = f;
-                    }
-                }
             });
-            if d.fmt != Fmt::Pdf {
+            let _ = pdf_t;
+            reveal(ui, did.with("r_every"), d.fmt == Fmt::Pdf && d.split == Split::Every, 42.0, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pages per file").size(12.0).color(pal.mute));
+                    Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, pal.line2)).corner_radius(9).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                        ui.add(TextEdit::singleline(&mut d.every).desired_width(48.0).frame(false));
+                    });
+                });
+            });
+            section(ui, "Format");
+            let fmts = [(Fmt::Pdf, "PDF"), (Fmt::Png, "PNG images"), (Fmt::Jpg, "JPG images")];
+            let cur = fmts.iter().position(|f| f.0 == d.fmt).unwrap_or(0);
+            if let Some(k) = chip_group(ui, pal, did.with("g_fmt"), &fmts.iter().map(|f| (f.1.to_string(), true)).collect::<Vec<_>>(), cur) {
+                d.fmt = fmts[k].0;
+            }
+            reveal(ui, did.with("r_dpi"), d.fmt != Fmt::Pdf, 44.0, |ui| {
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Resolution").size(12.0).color(pal.mute));
-                    for (v, t) in [(96.0, "Screen"), (150.0, "150 dpi"), (300.0, "300 dpi")] {
-                        if chip(ui, d.dpi == v, t, true) {
-                            d.dpi = v;
-                        }
+                    ui.add_space(4.0);
+                    let dpis = [(96.0, "Screen"), (150.0, "150 dpi"), (300.0, "300 dpi")];
+                    let cur = dpis.iter().position(|v| v.0 == d.dpi).unwrap_or(1);
+                    if let Some(k) = chip_group(ui, pal, did.with("g_dpi"), &dpis.iter().map(|v| (v.1.to_string(), true)).collect::<Vec<_>>(), cur) {
+                        d.dpi = dpis[k].0;
                     }
                 });
-            }
+            });
             let (groups, n, bad) = self.plan(&d);
             let files = if d.fmt == Fmt::Pdf { groups.len() } else { n };
             let redacted = groups.iter().flat_map(|g| g.1.iter()).any(|i| self.pages[*i].redacted());
@@ -2673,8 +2742,10 @@ impl App {
                     ui.label(RichText::new("Pages with redactions are flattened, so the hidden content is gone for good.").size(12.0).color(pal.mute));
                 }
             });
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(16.0);
+            // just the button row's height (filling the dialog left a gap above the buttons)
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let enter = ui.input(|i| i.key_pressed(Key::Enter));
                 if pill_button(ui, pal, "Export", true, files > 0 && !bad).clicked() || (enter && files > 0 && !bad) {
                     go = true;
@@ -2848,8 +2919,9 @@ impl App {
             ui.label(RichText::new(&c.title).font(FontId::new(15.0, FontFamily::Name("medium".into()))));
             ui.add_space(4.0);
             ui.label(RichText::new(&c.text).color(pal.mute));
-            ui.add_space(14.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(16.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if pill_button(ui, pal, &c.ok, true, true).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
                     answer = Some(true);
                 }
