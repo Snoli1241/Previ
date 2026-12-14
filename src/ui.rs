@@ -296,7 +296,7 @@ impl App {
                         self.find.focus = self.find.open;
                     }
                     ui.add_space(4.0);
-                    ui.scope(|ui| {
+                    ui.allocate_ui_with_layout(vec2(112.0, 32.0), Layout::right_to_left(Align::Center), |ui| {
                         ui.multiply_opacity(op * doc_t);
                         set_rise((dy, 1.0));
                         Frame::NONE.fill(pal.bg).stroke(Stroke::new(1.0, pal.line)).corner_radius(10).inner_margin(Margin::same(1)).show(ui, |ui| {
@@ -1665,23 +1665,6 @@ impl App {
                             ui.add(ProgressBar::new(f).desired_width(120.0).desired_height(4.0).fill(pal.acc));
                         }
                     });
-                });
-            });
-            ctx.request_repaint();
-        }
-        // zoom and page HUDs
-        for (id, t0, text, align, pos) in [
-            ("zhud", self.zoom_hud, format!("{:.0}%", self.pending_zoom() * 100.0), Align2::CENTER_BOTTOM, pos2(self.view.center().x, self.view.max.y - 28.0)),
-        ] {
-            let age = (now - t0) as f32;
-            if self.pages.is_empty() || age > 1.2 || self.toast.is_some() && id == "zhud" {
-                continue;
-            }
-            let a = (age / 0.12).min(1.0).min(((1.2 - age) / 0.35).max(0.0));
-            Area::new(Id::new(id)).order(Order::Foreground).fixed_pos(pos).pivot(align).interactable(false).show(ctx, |ui| {
-                ui.multiply_opacity(a * 0.92);
-                Frame::NONE.fill(pal.ink).corner_radius(99).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                    ui.label(RichText::new(text).color(pal.bg).strong().size(12.5));
                 });
             });
             ctx.request_repaint();

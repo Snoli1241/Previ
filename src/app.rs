@@ -361,18 +361,18 @@ impl App {
         let last_h = self.pages.last().map(|p| self.disp(p).1 * z * PX).unwrap_or(0.0);
         let top = (PAD + self.top_extra).max((vh - first_h) / 2.0);
         let bottom = (vh * 0.45).max((vh - last_h) / 2.0);
+        let maxw = self.pages.iter().map(|p| snap(self.disp(p).0 * z * PX)).fold(0.0f32, f32::max);
+        let content_w = (maxw + 2.0 * PAD).max(vw);
+        // every page is centred on the same vertical line, whatever its size
         let mut y = top;
-        let mut maxw: f32 = 0.0;
         let mut out = Vec::with_capacity(self.pages.len());
         for pg in &self.pages {
             let (w, h) = self.disp(pg);
             let (w, h) = (snap(w * z * PX), snap(h * z * PX));
-            maxw = maxw.max(w);
-            let x = if w <= vw - 2.0 * PAD { snap((vw - w) / 2.0) } else { PAD };
-            out.push(Rect::from_min_size(pos2(x, snap(y)), vec2(w, h)));
+            out.push(Rect::from_min_size(pos2(snap((content_w - w) / 2.0), snap(y)), vec2(w, h)));
             y += h + GAP;
         }
-        let total = vec2((maxw + 2.0 * PAD).max(vw), y - GAP + bottom);
+        let total = vec2(content_w, y - GAP + bottom);
         (out, total)
     }
     /// A page's width in device pixels at render level `lv` (zoom × 100 000), computed exactly
@@ -475,6 +475,7 @@ impl App {
         self.scroll.y = rects[i].min.y - 16.0;
         self.clamp_scroll(total);
         self.cur = i;
+        self.page_input = (i + 1).to_string();
         self.side_reveal = Some(i);
     }
     fn to_page(pg_rot: u16, base: (f32, f32), r: Rect, p: Pos2) -> [f32; 2] {
