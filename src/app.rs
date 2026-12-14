@@ -386,6 +386,7 @@ pub struct App {
     geom_saved: Option<[f32; 5]>,
     geom_dirty_t: f64,
     vis_since: HashMap<u64, f64>,
+    upd_pill: Option<(String, f32)>,
 }
 
 impl App {
@@ -495,11 +496,15 @@ impl App {
             geom_saved: None,
             geom_dirty_t: 0.0,
             vis_since: HashMap::new(),
+            upd_pill: None,
             upd_status: if crate::updates::update_url().is_some() { UpdStatus::Checking } else { UpdStatus::DevBuild },
             doc_t0: -10.0,
         };
         if !files.is_empty() {
             app.open_docs(files);
+        }
+        if cfg!(debug_assertions) && std::env::var_os("PREVI_FAKE_UPDATE").is_some() {
+            app.upd_pill = Some(("Updating Previ".into(), 0.45));
         }
         app
     }
@@ -1530,7 +1535,7 @@ impl App {
         let can_auto = !self.any_dirty() && (self.start_t < 0.0 || now - self.start_t < 30.0 || self.pages.is_empty());
         if self.upd_auto && self.any_dirty() {
             self.upd_auto = false;
-            self.busy = None;
+            self.upd_pill = None;
         }
         for m in msgs {
             match m {
@@ -1539,19 +1544,19 @@ impl App {
                     self.upd_status = UpdStatus::Downloading(0.0);
                     if can_auto {
                         self.upd_auto = true;
-                        self.busy = Some(("Updating Previ".into(), 0.0));
+                        self.upd_pill = Some(("Updating Previ".into(), 0.0));
                     }
                 }
                 UpdMsg::Progress(f) => {
                     self.upd_status = UpdStatus::Downloading(f);
                     if self.upd_auto {
-                        self.busy = Some(("Updating Previ".into(), f.clamp(0.0, 1.0)));
+                        self.upd_pill = Some(("Updating Previ".into(), f.clamp(0.0, 1.0)));
                     }
                 }
                 UpdMsg::Ready(v) => {
                     self.upd_status = UpdStatus::Ready(v.clone());
                     if self.upd_auto && !self.any_dirty() {
-                        self.busy = Some(("Restarting".into(), 1.0));
+                        self.upd_pill = Some(("Restarting".into(), 1.0));
                         self.upd_restart_at = Some(now + 0.4);
                     } else {
                         self.update = Some(v);
@@ -1561,7 +1566,7 @@ impl App {
                     self.upd_status = UpdStatus::Failed;
                     if self.upd_auto {
                         self.upd_auto = false;
-                        self.busy = None;
+                        self.upd_pill = None;
                     }
                 }
             }

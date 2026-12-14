@@ -396,3 +396,9 @@ pub fn rotated_rect(center: Pos2, size: Vec2, radius: f32, angle: f32) -> Vec<Po
 pub fn anim_reset(ctx: &Context, id: Id) {
     ctx.data_mut(|d| d.remove::<AnimState>(id));
 }
+
+/// Puts an animation at `value` right now (no motion), so the next change starts from there.
+pub fn anim_set(ctx: &Context, id: Id, value: f32) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(id, AnimState { from: value, to: value, t0: now - 10.0 }));
+}
