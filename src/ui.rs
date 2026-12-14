@@ -18,7 +18,10 @@ impl eframe::App for App {
         self.pump(ctx);
         let pal = theme::pal(ctx);
         self.drops(ctx);
-        if self.confirm.is_none() && self.export.is_none() {
+        if cfg!(debug_assertions) && ctx.input(|i| i.key_pressed(Key::F12)) {
+            self.dump_state();
+        }
+        if self.confirm.is_none() && self.export.is_none() && self.ask_default != AskDefault::Open {
             self.keys(ctx);
         }
         self.top_bar(ctx, &pal);
@@ -31,6 +34,7 @@ impl eframe::App for App {
         tooltip_overlay(ctx, &pal);
         self.export_dialog(ctx, &pal);
         self.confirm_dialog(ctx, &pal);
+        self.default_prompt(ctx, &pal);
         self.renders(ctx);
         let title = if self.pages.is_empty() { "Previ".to_string() } else { format!("{} – Previ", self.name) };
         if title != self.title {
@@ -261,7 +265,30 @@ impl App {
                                 let c = self.cur.saturating_sub(1);
                                 self.goto(ctx, c);
                             }
-                            let r = ui.add(TextEdit::singleline(&mut self.page_input).desired_width(40.0).horizontal_align(Align::Center).frame(false).font(FontId::proportional(13.0)).margin(Margin::symmetric(2, 5)));
+                            let pid = Id::new("page_input");
+                            let r = ui.add(TextEdit::singleline(&mut self.page_input).id(pid).desired_width(40.0).horizontal_align(Align::Center).frame(false).font(FontId::proportional(13.0)).margin(Margin::symmetric(2, 5)));
+                            if self.focus_page_input {
+                                self.focus_page_input = false;
+                                r.request_focus();
+                            }
+                            // clicking (or Ctrl+G) selects the whole number, so you just type the new one
+                            if r.gained_focus() || r.has_focus() && self.select_page_input {
+                                self.select_page_input = false;
+                                if let Some(mut st) = TextEdit::load_state(ctx, pid) {
+                                    let n = self.page_input.chars().count();
+                                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                                    st.store(ctx, pid);
+                                }
+                                // a click places the caret after this frame; select again next frame
+                                if r.gained_focus() {
+                                    self.select_page_input = true;
+                                    ctx.request_repaint();
+                                }
+                            }
+                            if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                                self.page_input = (self.cur + 1).to_string();
+                                r.surrender_focus();
+                            }
                             if r.hovered() && !r.has_focus() {
                                 ui.painter().rect_filled(r.rect, 7.0, pal.hover);
                             }
@@ -304,8 +331,11 @@ impl App {
                     let (dy, op) = rise_at(0.05);
                     set_rise((dy, op * doc_t));
                     if ibtn(ui, pal, Ic::Search, "Find (Ctrl F)", true, self.find.open).clicked() {
-                        self.find.open = !self.find.open;
-                        self.find.focus = self.find.open;
+                        if self.find.open {
+                            self.find.open = false;
+                        } else {
+                            self.open_find();
+                        }
                     }
                     ui.add_space(4.0);
                     ui.allocate_ui_with_layout(vec2(112.0, 32.0), Layout::right_to_left(Align::Center), |ui| {
@@ -423,6 +453,7 @@ impl App {
         let mut released = false;
         let mut empty_click = false;
         let mut thumb_wants: Vec<ThumbKey> = vec![];
+        let mut touched: Vec<ThumbKey> = vec![];
         let deleting = self.deleting.clone();
         sa.show_viewport(ui, |ui, vp| {
             let (rect, bg_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total), Sense::click());
@@ -492,6 +523,7 @@ impl App {
                         self.draw_spin(&p, br, s, idx, spin);
                     } else if let Some(t) = self.thumbs.get(&k) {
                         p.image(t.tex.id(), br, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        touched.push(k);
                     } else {
                         thumb_wants.push(k);
                     }
@@ -547,6 +579,12 @@ impl App {
             released = ctx.input(|i| i.pointer.primary_released());
         });
         self.side_thumb_wants = thumb_wants;
+        // thumbnails on screen in the sidebar count as in use, so the cache never drops them
+        for k in touched {
+            if let Some(t) = self.thumbs.get_mut(&k) {
+                t.used = self.frame;
+            }
+        }
         if let Some((i, m)) = clicked {
             let id = self.pages[i].id;
             if m.shift && self.sel_anchor.is_some() {
@@ -1130,6 +1168,25 @@ impl App {
             if let Some((pid, Some(m))) = self.ctx_target {
                 if self.edit {
                     self.mark_sel = Some((pid, m));
+                }
+            }
+        }
+        // double-click a text mark to edit it (egui reports the double click on release)
+        if dbl && self.edit && self.editing.is_none() && resp.contains_pointer() {
+            if let Some((i, r)) = self.page_under(pos) {
+                let pg = self.pages[i].clone();
+                let q = Self::to_page(pg.rot, self.base(&pg), r, pos);
+                let s = r.width() / self.disp(&pg).0;
+                if let Some(mid) = self.hit_mark(ctx, &pg, q, 4.0 / s) {
+                    if matches!(self.mark(pg.id, mid), Some(Mark::Text { .. })) {
+                        // a double click shouldn't leave a "move" step behind
+                        if let Drag::Move { moved: false, .. } = self.drag {
+                            self.drag = Drag::None;
+                        }
+                        self.mark_sel = Some((pg.id, mid));
+                        self.start_editing(pg.id, mid);
+                        return;
+                    }
                 }
             }
         }
@@ -1802,7 +1859,7 @@ impl App {
                 Area::new(Id::new("toast")).order(Order::Tooltip).fixed_pos(pivot).pivot(Align2::CENTER_BOTTOM).interactable(false).show(ctx, |ui| {
                     ui.multiply_opacity(a);
                     Frame::NONE.fill(pal.ink).corner_radius(10).inner_margin(Margin::symmetric(16, 10)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
-                        ui.label(RichText::new(&msg).color(pal.bg).size(13.0).strong());
+                        ui.add(Label::new(RichText::new(&msg).color(pal.bg).font(FontId::new(13.0, FontFamily::Name("medium".into())))).wrap_mode(TextWrapMode::Extend));
                     });
                 });
                 // animate in and out; stay still (no redraws) in between
@@ -1814,14 +1871,32 @@ impl App {
             }
         }
         // busy
+        if self.busy.is_none() {
+            theme::anim_reset(ctx, Id::new("busy_in"));
+        }
         if let Some((label, f)) = self.busy.clone() {
-            Area::new(Id::new("busy")).order(Order::Tooltip).fixed_pos(pos2(self.view.center().x, self.view.min.y + 16.0)).pivot(Align2::CENTER_TOP).interactable(false).show(ctx, |ui| {
-                Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(12).inner_margin(Margin::symmetric(16, 12)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+            let now = ctx.input(|i| i.time);
+            let mv = theme::anim_from(ctx, Id::new("busy_in"), 0.0, 1.0, 0.3, theme::spring);
+            let pivot = pos2(self.view.center().x, self.view.min.y + 12.0);
+            spring_layer(ctx, LayerId::new(Order::Tooltip, Id::new("busy")), pivot, mv, -10.0, 1.0);
+            let shown_f = theme::anim(ctx, Id::new("busy_f"), f.max(0.0), 0.3, theme::ease_out);
+            Area::new(Id::new("busy")).order(Order::Tooltip).fixed_pos(pivot).pivot(Align2::CENTER_TOP).interactable(false).show(ctx, |ui| {
+                ui.multiply_opacity(mv.min(1.0));
+                Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line2)).corner_radius(12).inner_margin(Margin::symmetric(16, 12)).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if pal.dark { 110 } else { 35 }) }).show(ui, |ui| {
+                    ui.set_min_width(208.0);
                     ui.horizontal(|ui| {
-                        ui.add(Spinner::new().size(14.0).color(pal.acc));
-                        ui.label(RichText::new(label).strong());
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        // spinner: a faint ring with an accent arc turning every 0.7s
+                        let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        ui.painter().circle_stroke(sr.center(), 6.0, Stroke::new(2.0, pal.line2));
+                        let a0 = (now % 0.7 / 0.7) as f32 * std::f32::consts::TAU;
+                        let arc: Vec<Pos2> = (0..=12).map(|k| { let a = a0 + k as f32 / 12.0 * 1.6; sr.center() + vec2(a.cos(), a.sin()) * 6.0 }).collect();
+                        ui.painter().add(Shape::line(arc, Stroke::new(2.0, pal.acc)));
+                        ui.add(Label::new(RichText::new(label).font(FontId::new(13.0, FontFamily::Name("medium".into()))).color(pal.ink)).wrap_mode(TextWrapMode::Extend));
                         if f >= 0.0 {
-                            ui.add(ProgressBar::new(f).desired_width(120.0).desired_height(4.0).fill(pal.acc));
+                            let (br, _) = ui.allocate_exact_size(vec2(96.0, 4.0), Sense::hover());
+                            ui.painter().rect_filled(br, 2.0, pal.line2);
+                            ui.painter().rect_filled(Rect::from_min_size(br.min, vec2(br.width() * shown_f.clamp(0.0, 1.0), 4.0)), 2.0, pal.acc);
                         }
                     });
                 });
@@ -1834,21 +1909,30 @@ impl App {
             p.rect_stroke(self.view.shrink(6.0), 12.0, Stroke::new(2.0, pal.acc), StrokeKind::Inside);
             p.text(self.view.center(), Align2::CENTER_CENTER, if self.sidebar { "Drop to open · drop on the sidebar to add pages" } else { "Drop to open" }, FontId::new(16.0, FontFamily::Name("medium".into())), pal.acc);
         }
-        // update ready
-        if let Some(v) = self.update.clone() {
-            Area::new(Id::new("upd")).order(Order::Foreground).fixed_pos(pos2(self.view.min.x + 16.0, self.view.max.y - 16.0)).pivot(Align2::LEFT_BOTTOM).show(ctx, |ui| {
-                Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(12).inner_margin(Margin::symmetric(14, 8)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+        // update ready (web: "Version X is ready", slides up from the corner)
+        let upd_on = self.update.is_some();
+        let ut = theme::anim(ctx, Id::new("upd_move"), if upd_on { 1.0 } else { 0.0 }, 0.35, theme::spring);
+        let uf = theme::anim(ctx, Id::new("upd_fade"), if upd_on { 1.0 } else { 0.0 }, 0.2, |x| x);
+        if let Some(v) = self.update.clone().filter(|_| uf > 0.001) {
+            let pivot = pos2(self.view.min.x + 16.0, self.view.max.y - 16.0);
+            spring_layer(ctx, LayerId::new(Order::Foreground, Id::new("upd")), pivot, ut, 12.0, 1.0);
+            Area::new(Id::new("upd")).order(Order::Foreground).fixed_pos(pivot).pivot(Align2::LEFT_BOTTOM).show(ctx, |ui| {
+                ui.multiply_opacity(uf);
+                Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line2)).corner_radius(12).inner_margin(Margin { left: 14, right: 8, top: 8, bottom: 8 }).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if pal.dark { 110 } else { 35 }) }).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Previ {v} is ready")).strong());
-                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(RichText::new(format!("Version {v} is ready")).font(FontId::new(13.0, FontFamily::Name("medium".into()))).color(pal.ink));
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if pill_button(ui, pal, "Later", false, true).clicked() {
                             self.update = None;
                         }
-                        if pill_button(ui, pal, "Restart now", true, true).clicked() {
+                        if pill_button(ui, pal, "Restart & update", true, true).clicked() {
                             if self.dirty() {
-                                self.toast(ctx, "Export your changes first, or it will update next time you open Previ");
+                                self.toast(ctx, "Export your changes first, or Previ updates next time you open it");
                             } else {
-                                crate::updates::restart_into_update();
+                                self.busy = Some(("Restarting".into(), 1.0));
+                                self.upd_restart_at = Some(ctx.input(|i| i.time) + 0.25);
+                                self.update = None;
                             }
                         }
                     });
@@ -1865,6 +1949,7 @@ impl App {
         }
         self.commit_text();
         let pages = if self.sel.len() > 1 { PagesSel::Selected } else { PagesSel::All };
+        self.export_seq += 1;
         self.export = Some(ExportDlg { pages, custom: String::new(), split: Split::One, every: "10".into(), fmt: Fmt::Pdf, dpi: 150.0, focus_custom: false });
     }
     fn open_export_sel(&mut self) {
@@ -1964,8 +2049,10 @@ impl App {
     }
 
     fn export_dialog(&mut self, ctx: &Context, pal: &Pal) {
+        // a fresh id per opening, so the dialog never starts at a size left over from last time
+        let did = Id::new(("export", self.export_seq));
         let Some(mut d) = self.export.take() else {
-            dialog_closed(ctx, Id::new("export"));
+            dialog_closed(ctx, did);
             return;
         };
         let mut go = false;
@@ -1974,8 +2061,8 @@ impl App {
         if !has_ch && d.split == Split::Chapters {
             d.split = Split::One;
         }
-        dialog_motion(ctx, Id::new("export"));
-        let m = Modal::new(Id::new("export")).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
+        dialog_motion(ctx, did);
+        let m = Modal::new(did).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Export").font(FontId::new(17.0, FontFamily::Name("medium".into()))));
@@ -2163,14 +2250,105 @@ impl App {
         }
     }
 
+    /// "Make Previ your PDF app?" — shown shortly after launch when Previ isn't the default
+    /// PDF app, unless the user ticked "Don't ask again".
+    fn default_prompt(&mut self, ctx: &Context, pal: &Pal) {
+        let now = ctx.input(|i| i.time);
+        if self.ask_default == AskDefault::Pending {
+            if self.start_t >= 0.0 && now - self.start_t > 1.2 && self.confirm.is_none() && self.export.is_none() && self.busy.is_none() {
+                self.ask_default = AskDefault::Open;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+                return;
+            }
+        }
+        if self.ask_default != AskDefault::Open {
+            return;
+        }
+        let id = Id::new("ask_default");
+        dialog_motion(ctx, id);
+        let mut answer: Option<bool> = None;
+        let m = Modal::new(id).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line2)).corner_radius(16).inner_margin(Margin::same(20)).shadow(egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(if pal.dark { 150 } else { 45 }) })).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.horizontal(|ui| {
+                let (lr, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                ui.painter().rect_filled(lr, 12.0, pal.acc_soft);
+                theme::logo(ui.painter(), lr.center(), 34.0, pal.acc);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Make Previ your PDF app?").font(FontId::new(15.0, FontFamily::Name("medium".into()))).color(pal.ink));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Open PDFs in Previ whenever you double-click them.").size(13.0).color(pal.mute));
+                });
+            });
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                // "Don't ask again" checkbox
+                let (r, resp) = ui.allocate_exact_size(vec2(130.0, 34.0), Sense::click());
+                if resp.clicked() {
+                    self.ask_never = !self.ask_never;
+                }
+                let t = theme::anim(ctx, id.with("chk"), if self.ask_never { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                let pop = theme::anim(ctx, id.with("chk_pop"), if self.ask_never { 1.0 } else { 0.0 }, 0.3, theme::spring);
+                let h = theme::anim(ctx, id.with("chk_h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                let br = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(16.0, 16.0));
+                ui.painter().rect(br, 4.0, theme::lerp_c(Color32::TRANSPARENT, pal.acc, t), Stroke::new(1.5, theme::lerp_c(theme::lerp_c(pal.faint, pal.mute, h), pal.acc, t)), StrokeKind::Inside);
+                if t > 0.01 {
+                    // the tick draws itself in
+                    let pts = [br.min + vec2(3.8, 8.3), br.min + vec2(6.8, 11.2), br.min + vec2(12.3, 5.2)];
+                    let k = (pop.min(1.0) * 2.0).min(2.0);
+                    let mut line = vec![pts[0]];
+                    if k <= 1.0 {
+                        line.push(pts[0] + (pts[1] - pts[0]) * k);
+                    } else {
+                        line.push(pts[1]);
+                        line.push(pts[1] + (pts[2] - pts[1]) * (k - 1.0));
+                    }
+                    ui.painter().add(Shape::line(line, Stroke::new(1.8, pal.on_acc)));
+                }
+                ui.painter().text(pos2(br.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, "Don't ask again", FontId::proportional(13.0), theme::lerp_c(pal.mute, pal.ink, h));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if pill_button(ui, pal, "Make default", true, true).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                        answer = Some(true);
+                    }
+                    if pill_button(ui, pal, "Not now", false, true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                crate::shell::open_default_settings();
+                self.ask_default = AskDefault::Done;
+                dialog_closed(ctx, id);
+                self.toast(ctx, "Choose Previ for .pdf in the settings that just opened");
+            }
+            Some(false) => {
+                if self.ask_never {
+                    crate::shell::set_flag("never_ask_default");
+                }
+                self.ask_default = AskDefault::Done;
+                dialog_closed(ctx, id);
+            }
+            None => {}
+        }
+    }
+
     fn confirm_dialog(&mut self, ctx: &Context, pal: &Pal) {
+        let cid = Id::new(("confirm", self.export_seq));
         let Some(c) = self.confirm.take() else {
-            dialog_closed(ctx, Id::new("confirm"));
+            dialog_closed(ctx, cid);
             return;
         };
         let mut answer = None;
-        dialog_motion(ctx, Id::new("confirm"));
-        let m = Modal::new(Id::new("confirm")).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
+        dialog_motion(ctx, cid);
+        let m = Modal::new(cid).backdrop_color(Color32::TRANSPARENT).frame(Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(16).inner_margin(Margin::same(20)).shadow(ctx.style().visuals.window_shadow)).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(RichText::new(&c.title).font(FontId::new(15.0, FontFamily::Name("medium".into()))));
             ui.add_space(4.0);
@@ -2229,11 +2407,13 @@ impl App {
             self.open_export();
         }
         if cmd(Key::F) {
-            self.find.open = true;
-            self.find.focus = true;
+            self.open_find();
         }
         if cmd(Key::B) {
             self.sidebar = !self.sidebar;
+        }
+        if cmd(Key::G) {
+            self.focus_page_input = true;
         }
         if cmd(Key::Equals) || cmd(Key::Plus) {
             self.fit = None;
@@ -2266,12 +2446,22 @@ impl App {
                     self.duplicate_pages();
                 }
             }
-            if self.mark_sel.is_some() && cmd(Key::C) {
+            // Ctrl+C / X / V arrive as clipboard events, not key presses
+            let (copy, cut, paste) = ctx.input(|i| (i.events.iter().any(|e| matches!(e, Event::Copy)), i.events.iter().any(|e| matches!(e, Event::Cut)), i.events.iter().any(|e| matches!(e, Event::Paste(_)))));
+            if (copy || cut) && self.mark_sel.is_some() {
                 let (pid, mid) = self.mark_sel.unwrap();
                 self.clip = self.mark(pid, mid).cloned();
-                self.toast(ctx, "Copied");
+                // put something on the system clipboard so Ctrl+V comes back to us as a paste
+                ctx.copy_text("Previ mark".into());
+                if cut {
+                    self.delete_mark();
+                    self.toast(ctx, "Cut");
+                } else {
+                    self.toast(ctx, "Copied");
+                }
             }
-            if self.clip.is_some() && cmd(Key::V) {
+            let paste_key = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V));
+            if (paste || paste_key) && self.clip.is_some() {
                 self.paste_mark(None);
             }
         }
@@ -2423,17 +2613,19 @@ impl App {
         }
         self.eng.want(tiles, thumbs);
         // evict old textures
-        if self.tiles.len() > 160 {
+        // keep GPU memory small: a screenful of sharp tiles plus a little scroll-back, and the
+        // thumbnails near what you're looking at
+        if self.tiles.len() > 56 {
             let mut v: Vec<(u64, TileKey)> = self.tiles.iter().map(|(k, t)| (t.used, *k)).collect();
             v.sort();
-            for (_, k) in v.iter().take(self.tiles.len() - 140) {
+            for (_, k) in v.iter().take(self.tiles.len() - 44) {
                 self.tiles.remove(k);
             }
         }
-        if self.thumbs.len() > 600 {
+        if self.thumbs.len() > 72 {
             let mut v: Vec<(u64, ThumbKey)> = self.thumbs.iter().map(|(k, t)| (t.used, *k)).collect();
             v.sort_by_key(|x| x.0);
-            for (_, k) in v.iter().take(self.thumbs.len() - 500) {
+            for (_, k) in v.iter().take(self.thumbs.len() - 56) {
                 self.thumbs.remove(k);
             }
         }

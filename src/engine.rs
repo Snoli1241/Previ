@@ -167,8 +167,19 @@ use image::{DynamicImage, RgbaImage};
 pub static FONT: &[u8] = include_bytes!("../assets/Inter.ttf");
 
 pub struct Source {
-    pub raw: RawDoc,
+    // `doc` borrows the bytes owned by `raw`, so it is declared (and dropped) first
     pub doc: Option<PdfDocument<'static>>,
+    pub raw: RawDoc,
+}
+
+/// Opens the text/export view of a document over the same bytes the renderer already holds,
+/// instead of a second copy of the whole file in memory.
+fn shared_doc(p: &'static Pdfium, raw: &RawDoc) -> Option<PdfDocument<'static>> {
+    let bytes = raw.bytes();
+    // SAFETY: the Arc'd buffer lives inside `raw`, which outlives the document (`Source` drops
+    // `doc` first, and `Req::Close` drops it explicitly before closing `raw`); it is never mutated.
+    let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+    p.load_pdf_from_byte_slice(slice, None).ok()
 }
 
 fn pcolor(c: model::Rgba) -> PdfColor {
@@ -299,7 +310,7 @@ pub fn build_pdf(p: &'static Pdfium, sources: &mut [Option<Source>], pages: &[Pa
                 (page, PageGeom { w: g.w, h: g.h, file_rot: 0, cx: 0.0, cy: 0.0, cw: g.w, ch: g.h })
             } else {
                 if src.doc.is_none() {
-                    src.doc = Some(p.load_pdf_from_byte_vec(src.raw.bytes().as_ref().clone(), None).map_err(e)?);
+                    src.doc = Some(shared_doc(p, &src.raw).ok_or("couldn't read the PDF")?);
                 }
                 out.pages_mut().copy_page_from_document(src.doc.as_ref().unwrap(), i as u16, idx).map_err(e)?;
                 (out.pages().get(idx).map_err(e)?, g)
@@ -519,9 +530,9 @@ fn worker(p: &'static Pdfium, sh: Arc<(Mutex<Wants>, Condvar)>, tx: Sender<Ev>, 
                         return Err("This PDF has no pages".to_string());
                     }
                     let geoms = (0..n).map(|i| raw.geom(p, i).unwrap_or(PageGeom { w: 612.0, h: 792.0, cw: 612.0, ch: 792.0, ..Default::default() })).collect();
-                    let doc = p.load_pdf_from_byte_vec(raw.bytes().as_ref().clone(), None).ok();
+                    let doc = shared_doc(p, &raw);
                     let chapters = doc.as_ref().map(chapters_of).unwrap_or_default();
-                    sources.push(Some(Source { raw, doc }));
+                    sources.push(Some(Source { doc, raw }));
                     Ok(OpenInfo { src: sources.len() - 1, name, geoms, chapters })
                 })();
                 send(Ev::Opened { id, res });
@@ -605,7 +616,7 @@ fn chapters_of(doc: &PdfDocument) -> Vec<(String, usize)> {
 fn high<'a>(p: &'static Pdfium, sources: &'a mut [Option<Source>], s: usize) -> Option<&'a PdfDocument<'static>> {
     let src = sources.get_mut(s)?.as_mut()?;
     if src.doc.is_none() {
-        src.doc = p.load_pdf_from_byte_vec(src.raw.bytes().as_ref().clone(), None).ok();
+        src.doc = shared_doc(p, &src.raw);
     }
     src.doc.as_ref()
 }

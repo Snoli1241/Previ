@@ -185,8 +185,19 @@ fn sep() -> MenuItem {
     MenuItem { label: String::new(), kbd: "", danger: false, disabled: false, act: None }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum AskDefault {
+    Pending,
+    Open,
+    Done,
+}
+
 pub enum UpdMsg {
+    /// a newer version exists and is downloading
+    Found(String),
+    Progress(f32),
     Ready(String),
+    Failed,
 }
 
 pub struct App {
@@ -268,6 +279,14 @@ pub struct App {
     spins: HashMap<u64, (u16, f32, f64)>,
     now: f64,
     chars_req: HashSet<(usize, usize)>,
+    indexing: HashSet<(usize, usize)>,
+    focus_page_input: bool,
+    upd_auto: bool,
+    export_seq: u64,
+    ask_default: AskDefault,
+    ask_never: bool,
+    upd_restart_at: Option<f64>,
+    select_page_input: bool,
     doc_t0: f64,
 }
 
@@ -353,6 +372,14 @@ impl App {
             spins: HashMap::new(),
             now: 0.0,
             chars_req: HashSet::new(),
+            indexing: HashSet::new(),
+            focus_page_input: false,
+            upd_auto: false,
+            export_seq: 0,
+            ask_default: if crate::shell::flag("never_ask_default") || crate::shell::is_default() { AskDefault::Done } else { AskDefault::Pending },
+            ask_never: false,
+            upd_restart_at: None,
+            select_page_input: false,
             doc_t0: -10.0,
         };
         if !files.is_empty() {
@@ -617,6 +644,7 @@ impl App {
         self.tiles.clear();
         self.thumbs.clear();
         self.index.clear();
+        self.indexing.clear();
         self.seen.clear();
         self.page_seen.clear();
         self.thumb_pos.clear();
@@ -652,7 +680,6 @@ impl App {
                         let pid = self.id();
                         added.push(Page { id: pid, src: Some((info.src, i)), blank: None, rot: 0, marks: vec![] });
                     }
-                    self.eng.index((0..info.geoms.len()).map(|i| (info.src, i)));
                     self.sources.insert(info.src, SrcMeta { geoms: info.geoms, chapters: info.chapters });
                 }
                 Some(Err(e)) => errors.push(if e == "password" { format!("{} is password-protected", g.names[k]) } else { format!("Couldn't open {}", g.names[k]) }),
@@ -840,6 +867,20 @@ impl App {
         }
         None
     }
+    /// Debug builds only: writes the app state for automated UI tests.
+    fn dump_state(&self) {
+        let Some(path) = std::env::var_os("PREVI_STATE") else { return };
+        let pages: Vec<String> = self.pages.iter().map(|p| format!("{}:{}:r{}:m{}{}", p.id, p.src.map(|s| s.1.to_string()).unwrap_or("blank".into()), p.rot, p.marks.len(), p.marks.iter().map(|m| match m { Mark::Text { text, .. } => format!("[T:{text}]"), Mark::Ink { .. } => "[I]".into(), Mark::Highlight { .. } => "[H]".into(), Mark::Redact { .. } => "[R]".into() }).collect::<String>())).collect();
+        let s = format!(
+            "cur={}\ninput={}\nzoom={:.3}\nfit={}\nscroll={:.0},{:.0}\nedit={}\ntool={:?}\nsel={:?}\nmark_sel={:?}\nediting={}\nsidebar={}\nfind_open={}\nhits={}\nhit_cur={}\nmenu={}\nexport={}\nundo={}\nredo={}\ncolor={:?}\nsize={}\npages={}\nn={}\nclip={}\n",
+            self.cur, self.page_input, self.zoom, match self.fit { Some(Fit::Page) => "page", Some(Fit::Width) => "width", None => "none" }, self.scroll.x, self.scroll.y, self.edit, self.tool,
+            self.sel.iter().filter_map(|id| self.pages.iter().position(|p| p.id == *id)).collect::<Vec<_>>(),
+            self.mark_sel.map(|m| m.1), self.editing.is_some(), self.sidebar, self.find.open, self.find.hits.len(), self.find.cur,
+            self.menu.as_ref().map(|m| m.items.iter().filter_map(|i| i.act.map(|_| i.label.clone())).collect::<Vec<_>>().join("|")).unwrap_or_default(),
+            self.export.is_some(), self.undo.len(), self.redo.len(), self.color, self.size, pages.join(" "), self.pages.len(), self.clip.is_some()
+        );
+        let _ = std::fs::write(path, s);
+    }
     /// Asks the engine for a page's character boxes (once), for highlights that follow text.
     fn want_chars(&mut self, pg: &Page) {
         if let Some((s, i)) = pg.src {
@@ -1009,6 +1050,23 @@ impl App {
 
     // ------------------------------------------------------------ find
 
+    /// Opens Find and starts reading the document's text in the background (only now, so just
+    /// viewing a PDF costs nothing extra).
+    fn open_find(&mut self) {
+        self.find.open = true;
+        self.find.focus = true;
+        let missing: Vec<(usize, usize)> = self.pages.iter().filter_map(|p| p.src).filter(|k| !self.index.contains_key(k) && !self.indexing.contains(k)).collect();
+        if !missing.is_empty() {
+            self.indexing.extend(missing.iter().copied());
+            // the page you're on first, then onwards
+            let cur = self.pages.get(self.cur).and_then(|p| p.src);
+            let mut order = missing;
+            if let Some(c) = cur {
+                order.sort_by_key(|k| (k.0 != c.0, if k.1 >= c.1 { k.1 - c.1 } else { usize::MAX / 2 + k.1 }));
+            }
+            self.eng.index(order.into_iter());
+        }
+    }
     fn run_search(&mut self) {
         let q: Vec<char> = self.find.q.trim().to_lowercase().chars().collect();
         let keep = self.find.hits.get(self.find.cur).map(|h| (h.pid, h.at));
@@ -1130,9 +1188,48 @@ impl App {
         if text_arrived && !self.find.q.trim().is_empty() {
             self.find.stale = true;
         }
-        if let Some(rx) = &self.upd_rx {
-            if let Ok(UpdMsg::Ready(v)) = rx.try_recv() {
-                self.update = Some(v);
+        let msgs: Vec<UpdMsg> = self.upd_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let idle = self.pages.is_empty() && self.groups.is_empty();
+        if self.upd_auto && !idle {
+            // a file was opened meanwhile: don't interrupt, offer the restart instead
+            self.upd_auto = false;
+            self.busy = None;
+        }
+        for m in msgs {
+            match m {
+                UpdMsg::Found(_) => {
+                    if idle {
+                        self.upd_auto = true;
+                        self.busy = Some(("Updating Previ".into(), 0.0));
+                    }
+                }
+                UpdMsg::Progress(f) => {
+                    if self.upd_auto {
+                        self.busy = Some(("Updating Previ".into(), f.clamp(0.0, 1.0)));
+                    }
+                }
+                UpdMsg::Ready(v) => {
+                    if self.upd_auto {
+                        self.busy = Some(("Restarting".into(), 1.0));
+                        self.upd_restart_at = Some(ctx.input(|i| i.time) + 0.4);
+                    } else {
+                        self.update = Some(v);
+                    }
+                }
+                UpdMsg::Failed => {
+                    if self.upd_auto {
+                        self.upd_auto = false;
+                        self.busy = None;
+                    }
+                }
+            }
+        }
+        if let Some(t) = self.upd_restart_at {
+            if ctx.input(|i| i.time) >= t {
+                self.upd_restart_at = None;
+                crate::updates::restart_into_update();
+            } else {
+                ctx.request_repaint();
             }
         }
     }
