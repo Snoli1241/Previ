@@ -23,6 +23,12 @@ pub struct Pal {
     pub dark: bool,
 }
 
+/// White at `a`/255 opacity, blended like CSS (#ffffffXX). egui's `from_white_alpha` treats `a`
+/// as linear light, which comes out several times brighter than the same value on the web.
+pub const fn white_a(a: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(a, a, a, a)
+}
+
 const fn hex(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
@@ -37,10 +43,10 @@ pub fn pal(ctx: &Context) -> Pal {
             ink: hex(0xece9f3),
             mute: hex(0x948ea3),
             faint: hex(0x5d576b),
-            line: Color32::from_white_alpha(15),
-            line2: Color32::from_white_alpha(26),
-            hover: Color32::from_white_alpha(13),
-            press: Color32::from_white_alpha(23),
+            line: white_a(15),
+            line2: white_a(26),
+            hover: white_a(13),
+            press: white_a(23),
             acc2: hex(0x9d82f8),
             acc: hex(0x8b6cf6),
             acc_soft: Color32::from_rgba_unmultiplied(139, 108, 246, 36),
@@ -104,7 +110,7 @@ pub fn install(ctx: &Context) {
 fn visuals(dark: bool) -> Visuals {
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
     let p = if dark {
-        (hex(0x131019), hex(0x1b1724), hex(0xece9f3), hex(0x8b6cf6), Color32::from_white_alpha(22), Color32::from_white_alpha(14))
+        (hex(0x131019), hex(0x1b1724), hex(0xece9f3), hex(0x8b6cf6), white_a(22), white_a(14))
     } else {
         (hex(0xffffff), hex(0xffffff), hex(0x15121c), hex(0x4c22b8), Color32::from_rgba_unmultiplied(26, 15, 51, 30), Color32::from_rgba_unmultiplied(59, 29, 138, 16))
     };

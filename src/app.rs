@@ -26,6 +26,8 @@ enum Tool {
 enum Fit {
     Page,
     Width,
+    /// what a document opens at: the page's width, but no more than 125%
+    Reading,
 }
 
 struct SrcMeta {
@@ -36,6 +38,8 @@ struct SrcMeta {
 struct Tex {
     tex: TextureHandle,
     used: u64,
+    /// when it arrived, for the fade-in
+    born: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -378,6 +382,10 @@ pub struct App {
     tab_cycle: Option<bool>,
     tab_drag_pos: Pos2,
     tab_out: bool,
+    geom_init: bool,
+    geom_saved: Option<[f32; 5]>,
+    geom_dirty_t: f64,
+    vis_since: HashMap<u64, f64>,
 }
 
 impl App {
@@ -483,6 +491,10 @@ impl App {
             tab_cycle: None,
             tab_drag_pos: Pos2::ZERO,
             tab_out: false,
+            geom_init: false,
+            geom_saved: None,
+            geom_dirty_t: 0.0,
+            vis_since: HashMap::new(),
             upd_status: if crate::updates::update_url().is_some() { UpdStatus::Checking } else { UpdStatus::DevBuild },
             doc_t0: -10.0,
         };
@@ -813,6 +825,7 @@ impl App {
         let fw = (self.view.width() - 64.0) / (w * PX);
         match f {
             Fit::Width => fw.min(1.6),
+            Fit::Reading => fw.min(1.25).max(fw.min((self.view.height() - 48.0) / (h * PX))),
             Fit::Page => fw.min((self.view.height() - 48.0) / (h * PX)).min(3.0),
         }
         .max(0.1)
@@ -1021,8 +1034,8 @@ impl App {
             self.paths = g.paths.clone();
             self.cur = 0;
             self.scroll = Vec2::ZERO;
-            self.fit = Some(Fit::Page);
-            self.zoom = self.fit_value(Fit::Page);
+            self.fit = Some(Fit::Reading);
+            self.zoom = self.fit_value(Fit::Reading);
             self.anim = None;
             self.settle_t = 0.0;
             self.doc_t0 = ctx.input(|i| i.time);
@@ -1192,7 +1205,7 @@ impl App {
         let pages: Vec<String> = self.pages.iter().map(|p| format!("{}:{}:r{}:m{}{}", p.id, p.src.map(|s| s.1.to_string()).unwrap_or("blank".into()), p.rot, p.marks.len(), p.marks.iter().map(|m| match m { Mark::Text { text, .. } => format!("[T:{text}]"), Mark::Ink { .. } => "[I]".into(), Mark::Highlight { .. } => "[H]".into(), Mark::Redact { .. } => "[R]".into() }).collect::<String>())).collect();
         let s = format!(
             "cur={}\ninput={}\nzoom={:.3}\nfit={}\nscroll={:.0},{:.0}\nedit={}\ntool={:?}\nsel={:?}\nmark_sel={:?}\nediting={}\nsidebar={}\nfind_open={}\nhits={}\nhit_cur={}\nmenu={}\nexport={}\nundo={}\nredo={}\ncolor={:?}\nsize={}\npages={}\nn={}\nclip={}\ntabs={}\nactive={}\nnames={}\nconfirm={}\nsettings={}\nopen_in={}\n",
-            self.cur, self.page_input, self.zoom, match self.fit { Some(Fit::Page) => "page", Some(Fit::Width) => "width", None => "none" }, self.scroll.x, self.scroll.y, self.edit, self.tool,
+            self.cur, self.page_input, self.zoom, match self.fit { Some(Fit::Page) => "page", Some(Fit::Width) => "width", Some(Fit::Reading) => "reading", None => "none" }, self.scroll.x, self.scroll.y, self.edit, self.tool,
             self.sel.iter().filter_map(|id| self.pages.iter().position(|p| p.id == *id)).collect::<Vec<_>>(),
             self.mark_sel.map(|m| m.1), self.editing.is_some(), self.sidebar, self.find.open, self.find.hits.len(), self.find.cur,
             self.menu.as_ref().map(|m| m.items.iter().filter_map(|i| i.act.map(|_| i.label.clone())).collect::<Vec<_>>().join("|")).unwrap_or_default(),
@@ -1464,11 +1477,11 @@ impl App {
                 }
                 Ev::Tile { key, w, h, rgba } => {
                     let tex = ctx.load_texture(format!("t{key:?}"), ColorImage::from_rgba_unmultiplied([w, h], &rgba), TextureOptions::LINEAR);
-                    self.tiles.insert(key, Tex { tex, used: self.frame });
+                    self.tiles.insert(key, Tex { tex, used: self.frame, born: ctx.input(|i| i.time) });
                 }
                 Ev::Thumb { key, w, h, rgba } => {
                     let tex = ctx.load_texture(format!("p{key:?}"), ColorImage::from_rgba_unmultiplied([w, h], &rgba), TextureOptions::LINEAR);
-                    self.thumbs.insert(key, Tex { tex, used: self.frame });
+                    self.thumbs.insert(key, Tex { tex, used: self.frame, born: ctx.input(|i| i.time) });
                 }
                 Ev::Text { src, idx, text } => {
                     if self.sources.contains_key(&src) {

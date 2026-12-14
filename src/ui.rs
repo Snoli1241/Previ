@@ -21,6 +21,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.now = ctx.input(|i| i.time);
+        self.window_geometry(ctx);
         self.reap_tabs();
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing_window && self.any_dirty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -177,7 +178,7 @@ fn tbtn(ui: &mut Ui, pal: &Pal, ic: Option<Ic>, text: &str, kind: Btn, enabled: 
     p.rect(br, 8.0, bg.gamma_multiply(op * dis), Stroke::new(stroke.width, stroke.color.gamma_multiply(op * dis)), StrokeKind::Inside);
     if kind == Btn::Primary && enabled {
         // inner top highlight
-        p.hline(br.shrink(6.0).x_range(), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha((38.0 * op) as u8)));
+        p.hline(br.shrink(6.0).x_range(), br.min.y + 1.0, Stroke::new(1.0, theme::white_a((38.0 * op) as u8)));
     }
     let fg = fg.gamma_multiply(op * dis);
     let mut x = br.center().x - (g.size().x + iw) * press / 2.0;
@@ -403,94 +404,132 @@ impl App {
 
     fn tab_bar(&mut self, ctx: &Context, pal: &Pal) {
         let live = self.tabs.iter().filter(|t| t.closing.is_none()).count();
-        let show = theme::anim(ctx, Id::new("tabs_h"), if live >= 2 { 1.0 } else { 0.0 }, 0.28, theme::ease_out);
+        let show = theme::anim(ctx, Id::new("tabs_h"), if live >= 2 { 1.0 } else { 0.0 }, 0.32, theme::ease_out);
         if show <= 0.001 {
             return;
         }
         let now = ctx.input(|i| i.time);
-        let h = (38.0 * show).round().max(1.0);
-        TopBottomPanel::top("tabs").exact_height(h).show_separator_line(false).frame(Frame::NONE.fill(pal.bg)).show(ctx, |ui| {
+        let h = (40.0 * show).round().max(1.0);
+        // the strip shares the top bar's colour so both read as one header
+        TopBottomPanel::top("tabs").exact_height(h).show_separator_line(false).frame(Frame::NONE.fill(pal.panel)).show(ctx, |ui| {
             let full = ui.max_rect();
             ui.set_clip_rect(full);
             ui.painter().hline(full.x_range(), full.max.y - 0.5, Stroke::new(1.0, pal.line));
             ui.multiply_opacity(show);
-            let strip = Rect::from_min_max(pos2(full.min.x + 8.0, full.max.y - 36.0), pos2(full.max.x - 8.0, full.max.y - 4.0));
-            let plus_w = 32.0;
-            let n = self.tabs.len().max(1) as f32;
-            let base_w = ((strip.width() - plus_w - 6.0) / n - 4.0).clamp(96.0, 220.0);
-            // widths animate in on open and out on close; x positions glide on reorder
+            let strip = Rect::from_min_max(pos2(full.min.x + 10.0, full.max.y - 37.0 + 4.0 * (1.0 - show)), pos2(full.max.x - 10.0, full.max.y - 7.0 + 4.0 * (1.0 - show)));
+            let n = self.tabs.iter().filter(|t| t.closing.is_none()).count().max(1) as f32;
+            let base_w = ((strip.width() - 40.0) / n - 2.0).clamp(110.0, 230.0);
+            // target slots: widths grow in on open and shrink away on close
             let mut x = strip.min.x;
             let mut slots = vec![];
             for t in &self.tabs {
-                let appear = theme::ease_out(((now - t.opened) / 0.25) as f32);
-                let gone = t.closing.map(|c| theme::ease_out(((now - c) / 0.22) as f32)).unwrap_or(0.0);
-                let w = base_w * appear * (1.0 - gone);
-                if appear < 1.0 || gone > 0.0 {
+                let appear = theme::ease_out(((now - t.opened) / 0.32) as f32);
+                let gone = t.closing.map(|c| theme::ease_out(((now - c) / 0.24) as f32)).unwrap_or(0.0);
+                let k = appear * (1.0 - gone);
+                if appear < 1.0 || t.closing.is_some() {
                     ctx.request_repaint();
                 }
-                slots.push((t.id, x, w, (1.0 - gone) * appear));
-                x += w + 4.0 * appear * (1.0 - gone);
+                slots.push((t.id, x, base_w * k, k));
+                x += (base_w + 2.0) * k;
+            }
+            let drag_id = self.tab_drag.map(|d| d.0);
+            let ptr = ctx.input(|i| i.pointer.hover_pos());
+            // where each tab is drawn this frame (glides to its slot; the dragged one follows you)
+            let mut rects: Vec<Rect> = vec![];
+            for &(id, tx, w, _) in &slots {
+                let gx = theme::anim(ctx, Id::new(("tab_x", id)), tx, 0.28, theme::ease_out);
+                let mut r = Rect::from_min_size(pos2(gx, strip.min.y), vec2(w.max(0.0), strip.height()));
+                if let (Some((did, off)), Some(p)) = (self.tab_drag, ptr) {
+                    if did == id && !self.tab_out {
+                        let fx = (p.x - off).clamp(strip.min.x - 20.0, strip.max.x - w + 20.0);
+                        let sx = theme::anim(ctx, Id::new("tab_drag_x"), fx, 0.08, theme::ease_out);
+                        r = Rect::from_min_size(pos2(sx, strip.min.y), r.size());
+                    }
+                }
+                rects.push(r);
+            }
+            // the active tab's raised pill slides between tabs with a spring
+            if let Some(ar) = rects.get(self.active).copied().filter(|r| r.width() > 1.0) {
+                let dragging_active = drag_id == Some(self.tabs[self.active].id);
+                let ix = if dragging_active { ar.min.x } else { theme::anim(ctx, Id::new("tab_ind_x"), ar.min.x, 0.34, theme::spring) };
+                let iw = if dragging_active { ar.width() } else { theme::anim(ctx, Id::new("tab_ind_w"), ar.width(), 0.34, theme::spring) };
+                if dragging_active {
+                    // keep the spring in step so it doesn't jump when you let go
+                    theme::anim(ctx, Id::new("tab_ind_x"), ar.min.x, 0.0001, |t| t);
+                    theme::anim(ctx, Id::new("tab_ind_w"), ar.width(), 0.0001, |t| t);
+                }
+                let lift = theme::anim(ctx, Id::new("tab_lift"), if dragging_active && !self.tab_out { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                let ir = Rect::from_min_size(pos2(ix, ar.min.y - 1.0 * lift), vec2(iw, ar.height()));
+                let p = ui.painter();
+                p.add(egui::epaint::Shadow { offset: [0, (1.0 + 5.0 * lift) as i8], blur: (5.0 + 12.0 * lift) as u8, spread: 0, color: Color32::from_black_alpha((if pal.dark { 70.0 } else { 22.0 } * (1.0 + lift)) as u8) }.as_shape(ir, 8));
+                p.rect(ir, 8.0, pal.raise, Stroke::new(1.0, pal.line2), StrokeKind::Inside);
             }
             let mut clicked = None;
             let mut close = None;
             let mut menu = None;
-            let drag_id = self.tab_drag.map(|d| d.0);
-            for (k, &(id, tx, w, alpha)) in slots.iter().enumerate() {
+            let hovered_k = ptr.and_then(|p| rects.iter().position(|r| r.contains(p)));
+            for (k, &(id, _, w, vis)) in slots.iter().enumerate() {
                 if w < 2.0 {
                     continue;
                 }
-                let gx = theme::anim(ctx, Id::new(("tab_x", id)), tx, 0.25, theme::ease_out);
-                let gx = if drag_id == Some(id) { tx } else { gx };
-                let mut r = Rect::from_min_size(pos2(gx, strip.min.y), vec2(w, strip.height()));
-                if let (Some((did, off)), Some(p)) = (self.tab_drag, ctx.input(|i| i.pointer.hover_pos())) {
-                    if did == id && !self.tab_out {
-                        r = r.translate(vec2(p.x - off - r.min.x, 0.0));
-                    }
-                }
+                let r = rects[k];
                 let resp = ui.interact(r, Id::new(("tab", id)), Sense::click_and_drag());
                 let active = k == self.active;
-                let at = theme::anim(ctx, Id::new(("tab_a", id)), if active { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
-                let hv = theme::anim(ctx, Id::new(("tab_h", id)), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
-                let mut p = ui.painter().clone();
+                let at = theme::anim(ctx, Id::new(("tab_a", id)), if active { 1.0 } else { 0.0 }, 0.22, theme::ease_out);
+                let hv = theme::anim(ctx, Id::new(("tab_h", id)), if resp.hovered() && !active { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
                 let lifted = drag_id == Some(id) && self.tab_out;
-                p.multiply_opacity(alpha * if lifted { 0.35 } else { 1.0 });
-                if at > 0.01 {
-                    p.add(egui::epaint::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha((40.0 * at) as u8) }.as_shape(r, 9));
+                let mut p = ui.painter().clone();
+                p.multiply_opacity(vis * if lifted { 0.3 } else { 1.0 });
+                if hv > 0.01 {
+                    p.rect_filled(r.shrink(1.0), 8.0, pal.hover.gamma_multiply(hv));
                 }
-                let bg = theme::lerp_c(theme::lerp_c(Color32::TRANSPARENT, pal.hover, hv), pal.raise, at);
-                p.rect(r, 9.0, bg, Stroke::new(1.0, pal.line2.gamma_multiply(at)), StrokeKind::Inside);
-                // close button (and the unsaved dot, which it replaces on hover)
-                let cr = Rect::from_center_size(pos2(r.max.x - 15.0, r.center().y), vec2(20.0, 20.0));
-                let cresp = ui.interact(cr, Id::new(("tab_x_btn", id)), Sense::click());
-                let ch = theme::anim(ctx, Id::new(("tab_xh", id)), if cresp.hovered() { 1.0 } else { 0.0 }, 0.12, theme::ease_out);
-                let dirty = self.tab_dirty(k);
-                let show_x = theme::anim(ctx, Id::new(("tab_xs", id)), if resp.hovered() || cresp.hovered() || (active && !dirty) { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
-                // name
+                // thin dividers between quiet neighbours
+                if k + 1 < slots.len() {
+                    let quiet = k != self.active && k + 1 != self.active && hovered_k != Some(k) && hovered_k != Some(k + 1);
+                    let dv = theme::anim(ctx, Id::new(("tab_div", id)), if quiet { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                    if dv > 0.01 {
+                        p.vline(r.max.x + 1.0, Rect::from_center_size(r.center(), vec2(1.0, 14.0)).y_range(), Stroke::new(1.0, pal.line2.gamma_multiply(dv)));
+                    }
+                }
+                // content rises a little as a tab opens
+                let dy = 4.0 * (1.0 - vis);
+                let fc = theme::lerp_c(pal.mute, pal.ink, at.max(hv * 0.7));
+                // page glyph
+                let gr = Rect::from_center_size(pos2(r.min.x + 17.0, r.center().y + dy), vec2(10.0, 13.0));
+                let gc = theme::lerp_c(pal.faint, pal.acc, at);
+                let fold = 3.5;
+                p.add(Shape::line(vec![gr.left_top(), pos2(gr.max.x - fold, gr.min.y), pos2(gr.max.x, gr.min.y + fold), gr.right_bottom(), gr.left_bottom(), gr.left_top()], Stroke::new(1.3, gc)));
+                // name, fading out at the edge when it's too long
                 let name = self.tab_name(k);
-                let fc = theme::lerp_c(pal.mute, pal.ink, at.max(hv * 0.6));
                 let font = if active { FontId::new(12.5, FontFamily::Name("medium".into())) } else { FontId::proportional(12.5) };
-                let text_r = Rect::from_min_max(pos2(r.min.x + 12.0, r.min.y), pos2(r.max.x - 30.0, r.max.y));
-                let g = p.layout_no_wrap(name.clone(), font, fc);
+                let text_r = Rect::from_min_max(pos2(r.min.x + 29.0, r.min.y), pos2(r.max.x - 28.0, r.max.y));
+                let g = p.layout_no_wrap(name, font, fc);
                 let tp = p.with_clip_rect(text_r.intersect(p.clip_rect()));
-                tp.galley(pos2(text_r.min.x, r.center().y - g.size().y / 2.0), g.clone(), fc);
+                tp.galley(pos2(text_r.min.x, r.center().y - g.size().y / 2.0 + dy), g.clone(), fc);
                 if g.size().x > text_r.width() {
-                    // fade the cut-off end of a long name
-                    let fade = Rect::from_min_max(pos2(text_r.max.x - 18.0, r.min.y + 1.0), pos2(text_r.max.x, r.max.y - 1.0));
+                    let bgc = if active { pal.raise } else { theme::lerp_c(pal.panel, pal.hover, hv) };
+                    let fade = Rect::from_min_max(pos2(text_r.max.x - 22.0, r.min.y + 2.0), pos2(text_r.max.x, r.max.y - 2.0));
                     let mut mesh = egui::epaint::Mesh::default();
                     mesh.colored_vertex(fade.left_top(), Color32::TRANSPARENT);
-                    mesh.colored_vertex(fade.right_top(), bg);
-                    mesh.colored_vertex(fade.right_bottom(), bg);
+                    mesh.colored_vertex(fade.right_top(), bgc);
+                    mesh.colored_vertex(fade.right_bottom(), bgc);
                     mesh.colored_vertex(fade.left_bottom(), Color32::TRANSPARENT);
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(0, 2, 3);
                     p.add(mesh);
                 }
+                // close button, or the dot for unexported changes until you hover
+                let cr = Rect::from_center_size(pos2(r.max.x - 15.0, r.center().y + dy), vec2(20.0, 20.0));
+                let cresp = ui.interact(cr, Id::new(("tab_x_btn", id)), Sense::click());
+                let ch = theme::anim(ctx, Id::new(("tab_xh", id)), if cresp.hovered() { 1.0 } else { 0.0 }, 0.12, theme::ease_out);
+                let dirty = self.tab_dirty(k);
+                let show_x = theme::anim(ctx, Id::new(("tab_xs", id)), if resp.hovered() || cresp.hovered() || (active && !dirty) { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
                 if dirty && show_x < 0.99 {
-                    p.circle_filled(cr.center(), 3.5, pal.acc.gamma_multiply(1.0 - show_x));
+                    p.circle_filled(cr.center(), 3.5 * (1.0 - show_x * 0.5), pal.acc.gamma_multiply(1.0 - show_x));
                 }
                 if show_x > 0.01 {
-                    p.rect_filled(cr, 6.0, theme::lerp_c(Color32::TRANSPARENT, pal.press, ch).gamma_multiply(show_x));
-                    theme::icon_t(&p, cr, Ic::Close, fc.gamma_multiply(show_x), 0.75, 0.0);
+                    p.circle_filled(cr.center(), 9.0, theme::lerp_c(Color32::TRANSPARENT, pal.press, ch).gamma_multiply(show_x));
+                    theme::icon_t(&p, cr, Ic::Close, fc.gamma_multiply(show_x), 0.7 + 0.05 * ch, 0.0);
                 }
                 if cresp.clicked() {
                     close = Some(k);
@@ -504,11 +543,13 @@ impl App {
                     menu = Some((k, resp.interact_pointer_pos().unwrap_or(r.center_bottom())));
                 }
                 if resp.drag_started() && self.tabs[k].closing.is_none() {
-                    if let Some(p) = resp.interact_pointer_pos() {
-                        self.tab_drag = Some((id, p.x - r.min.x));
+                    if let Some(pp) = resp.interact_pointer_pos() {
+                        self.tab_drag = Some((id, pp.x - r.min.x));
+                        theme::anim(ctx, Id::new("tab_drag_x"), r.min.x, 0.0001, |t| t);
                     }
                 }
             }
+            let x = slots.last().map(|s| theme::anim(ctx, Id::new("tab_plus_x"), s.1 + s.2 + 4.0, 0.28, theme::ease_out)).unwrap_or(strip.min.x);
             // dragging: reorder inside the strip, or pull the tab out to give it its own window
             if let Some((did, _)) = self.tab_drag {
                 let ptr = ctx.input(|i| i.pointer.latest_pos());
@@ -550,8 +591,8 @@ impl App {
                 }
             }
             // new tab
-            let pr = Rect::from_min_size(pos2(x + 2.0, strip.min.y + 1.0), vec2(30.0, 30.0));
-            let clicked_plus = ui.scope_builder(UiBuilder::new().max_rect(pr), |ui| ibtn_sized(ui, pal, Ic::Plus, "Open in a new tab (Ctrl T)", true, false, 30.0).clicked()).inner;
+            let pr = Rect::from_min_size(pos2(x, strip.min.y), vec2(30.0, strip.height()));
+            let clicked_plus = ui.scope_builder(UiBuilder::new().max_rect(pr), |ui| ibtn_sized_w(ui, pal, Ic::Plus, "Open in a new tab (Ctrl T)", true, false, vec2(30.0, strip.height())).clicked()).inner;
             if clicked_plus {
                 self.open_new_tab_dialog();
             }
@@ -575,25 +616,54 @@ impl App {
         });
     }
 
-    /// The card that follows the pointer while a tab is dragged out of the strip.
+    /// While a tab is dragged out, a small borderless preview window follows the pointer across
+    /// the whole screen; the new Previ window opens where you let go.
     fn tab_ghost(&self, ctx: &Context, pal: &Pal, k: usize, p: Pos2) {
         let blocked = self.tab_dirty(k);
         let has_file = (if k == self.active { &self.paths } else { &self.tabs[k].doc.paths }).first().is_some();
-        let t = theme::anim_from(ctx, Id::new("tab_ghost"), 0.0, 1.0, 0.25, theme::spring);
-        let layer = LayerId::new(Order::Tooltip, Id::new("tab_ghost_layer"));
-        spring_layer(ctx, layer, p, t, 0.0, 0.9);
-        Area::new(Id::new("tab_ghost_layer")).order(Order::Tooltip).fixed_pos(p + vec2(-90.0, -16.0)).interactable(false).show(ctx, |ui| {
-            Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.5, if blocked || !has_file { pal.line2 } else { pal.acc })).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).shadow(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if pal.dark { 140 } else { 50 }) }).show(ui, |ui| {
-                ui.set_min_width(180.0);
-                ui.add(Label::new(RichText::new(self.tab_name(k)).font(FontId::new(13.0, FontFamily::Name("medium".into()))).color(pal.ink)).wrap_mode(TextWrapMode::Truncate));
-                let note = if !has_file {
-                    "Nothing to open in a new window"
-                } else if blocked {
-                    "Export your changes first"
-                } else {
-                    "Release to open in a new window"
-                };
-                ui.label(RichText::new(note).size(12.0).color(if blocked || !has_file { pal.mute } else { pal.acc }));
+        let origin = ctx.input(|i| i.viewport().inner_rect).map(|r| r.min).unwrap_or(Pos2::ZERO);
+        let size = vec2(240.0, 168.0);
+        let at = origin + p.to_vec2() - vec2(size.x * 0.5, 18.0);
+        let name = self.tab_name(k);
+        let note = if !has_file {
+            "Nothing to open in a new window"
+        } else if blocked {
+            "Export your changes first"
+        } else {
+            "Release to open here"
+        };
+        let ok = has_file && !blocked;
+        let pal = *pal;
+        let vb = ViewportBuilder::default()
+            .with_title("Previ")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_always_on_top()
+            .with_mouse_passthrough(true)
+            .with_position(at)
+            .with_inner_size(size);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("previ_tab_ghost"), vb, move |gctx, _class| {
+            gctx.send_viewport_cmd(ViewportCommand::OuterPosition(at));
+            CentralPanel::default().frame(Frame::NONE.fill(pal.canvas)).show(gctx, |ui| {
+                let r = ui.max_rect();
+                let p = ui.painter();
+                p.rect_stroke(r, 0.0, Stroke::new(1.5, if ok { pal.acc } else { pal.line2 }), StrokeKind::Inside);
+                // a miniature Previ window: title bar with the logo and the file's name, a page
+                let bar = Rect::from_min_size(r.min + vec2(1.5, 1.5), vec2(r.width() - 3.0, 26.0));
+                p.rect_filled(bar, 0.0, pal.panel);
+                p.hline(bar.x_range(), bar.max.y, Stroke::new(1.0, pal.line));
+                theme::logo(p, pos2(bar.min.x + 15.0, bar.center().y), 15.0, pal.acc);
+                let tr = Rect::from_min_max(pos2(bar.min.x + 28.0, bar.min.y), pos2(bar.max.x - 8.0, bar.max.y));
+                p.with_clip_rect(tr).text(pos2(tr.min.x, tr.center().y), Align2::LEFT_CENTER, &name, FontId::new(12.0, FontFamily::Name("medium".into())), pal.ink);
+                let page = Rect::from_center_size(pos2(r.center().x, bar.max.y + 52.0), vec2(56.0, 72.0));
+                p.rect_filled(page.translate(vec2(0.0, 2.0)), 2.0, Color32::from_black_alpha(60));
+                p.rect_filled(page, 2.0, Color32::WHITE);
+                for (i, w) in [0.45f32, 0.8, 0.7, 0.8, 0.55].iter().enumerate() {
+                    let y = page.min.y + 10.0 + i as f32 * 9.0;
+                    p.line_segment([pos2(page.min.x + 8.0, y), pos2(page.min.x + 8.0 + (page.width() - 16.0) * w, y)], Stroke::new(2.0, if i == 0 { pal.acc } else { Color32::from_gray(214) }));
+                }
+                p.text(pos2(r.center().x, r.max.y - 16.0), Align2::CENTER_CENTER, note, FontId::new(12.0, FontFamily::Name("medium".into())), if ok { pal.acc } else { pal.mute });
             });
         });
     }
@@ -608,12 +678,55 @@ impl App {
             self.toast(ctx, "Export your changes first, then drag the tab out");
             return;
         }
-        // where on screen it was dropped (the new window's corner lands just up-left of it)
+        // the new window's top-left lands where the preview window's was
         let origin = ctx.input(|i| i.viewport().inner_rect).map(|r| r.min).unwrap_or(Pos2::ZERO);
-        let at = origin + drop.to_vec2() - vec2(140.0, 26.0);
+        let at = origin + drop.to_vec2() - vec2(120.0, 18.0);
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).arg("--new-window").arg("--at").arg(format!("{:.0},{:.0}", at.x.max(0.0), at.y.max(0.0))).arg(&path).spawn();
             self.close_tab(ctx, k);
+        }
+    }
+
+    /// First launch: size the window to the screen. Afterwards: remember where it is.
+    fn window_geometry(&mut self, ctx: &Context) {
+        let (outer, inner, maximized, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false), v.monitor_size)
+        });
+        if !self.geom_init {
+            if let Some(m) = monitor {
+                self.geom_init = true;
+                // a window opened by dropping a tab keeps fully on screen
+                if let (true, Some(o)) = (std::env::args().any(|a| a == "--at"), outer) {
+                    let x = o.min.x.min(m.x - o.width()).max(0.0);
+                    let y = o.min.y.min(m.y - o.height() - 40.0).max(0.0);
+                    if (x - o.min.x).abs() > 1.0 || (y - o.min.y).abs() > 1.0 {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x, y)));
+                    }
+                }
+                if crate::shell::setting("window").is_none() && !std::env::args().any(|a| a == "--at") {
+                    let w = (m.x * 0.82).clamp(1200.0_f32.min(m.x - 40.0), 1680.0);
+                    let h = (m.y * 0.82).clamp(820.0_f32.min(m.y - 60.0), 1120.0);
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(((m.x - w) / 2.0).max(0.0), ((m.y - h) / 2.0 - 10.0).max(0.0))));
+                }
+            }
+        }
+        let (Some(o), Some(i)) = (outer, inner) else { return };
+        let geo = if maximized {
+            // keep the normal size, just note that it's maximised
+            self.geom_saved.map(|g| [g[0], g[1], g[2], g[3], 1.0]).unwrap_or([o.min.x, o.min.y, i.width(), i.height(), 1.0])
+        } else {
+            [o.min.x.round(), o.min.y.round(), i.width().round(), i.height().round(), 0.0]
+        };
+        if self.geom_saved != Some(geo) {
+            self.geom_saved = Some(geo);
+            self.geom_dirty_t = self.now;
+            // write once things have settled
+            ctx.request_repaint_after(std::time::Duration::from_millis(700));
+        } else if self.geom_dirty_t > 0.0 && self.now - self.geom_dirty_t > 0.6 {
+            self.geom_dirty_t = 0.0;
+            crate::shell::set_setting("window", &geo.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","));
         }
     }
 
@@ -1225,10 +1338,25 @@ impl App {
             painter.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_black_alpha(13)), StrokeKind::Outside);
             if let Some((s, idx)) = pg.src {
                 let tk = ThumbKey { src: s as u32, idx: idx as u32, rot: pg.rot };
-                if let Some(t) = self.thumbs.get(&tk) {
-                    painter.image(t.tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    touched_thumbs.push(tk);
-                } else {
+                // the small preview is only a stand-in when the sharp version is late (fast
+                // scrolling, zooming); normally pages go straight from blank to sharp
+                let since = *self.vis_since.entry(pg.id).or_insert(now);
+                let fw_now = self.page_px(pg, self.level, ppp);
+                let sharp_ready = self.level != 0 && self.tiles.keys().any(|k| k.src == s as u32 && k.idx == idx as u32 && k.rot == pg.rot && (k.level == fw_now || k.level == self.page_px(pg, self.prev_level, ppp)));
+                let late = now - since > 0.12 || self.anim.is_some();
+                match self.thumbs.get(&tk) {
+                    Some(t) if !sharp_ready && late => {
+                        let a = theme::ease_out(((now - t.born.max(since + 0.12)) / 0.2) as f32);
+                        painter.image(t.tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(a));
+                        touched_thumbs.push(tk);
+                        if a < 1.0 {
+                            ctx.request_repaint();
+                        }
+                    }
+                    Some(_) => touched_thumbs.push(tk),
+                    None => {}
+                }
+                if !sharp_ready {
                     shimmer(&painter, r, now);
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 }
@@ -1256,7 +1384,12 @@ impl App {
                                 let tw = (fw - (tx * TILE) as f32).min(TILE as f32);
                                 let th = (fh - (ty * TILE) as f32).min(TILE as f32);
                                 let tr = Rect::from_min_size(r.min + vec2((tx * TILE) as f32, (ty * TILE) as f32) * k, vec2(tw, th) * k);
-                                painter.image(t.tex.id(), tr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                // fresh tiles fade in instead of popping
+                                let fa = theme::ease_out(((now - t.born) / 0.18) as f32);
+                                if fa < 1.0 {
+                                    ctx.request_repaint();
+                                }
+                                painter.image(t.tex.id(), tr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(fa));
                                 touched_tiles.push(key);
                             }
                         }
@@ -1325,6 +1458,8 @@ impl App {
             }
         }
         self.visible = visible.iter().map(|(i, r)| (*i, *r)).collect();
+        let vis_ids: HashSet<u64> = visible.iter().map(|(i, _)| self.pages[*i].id).collect();
+        self.vis_since.retain(|id, _| vis_ids.contains(id));
 
         self.view_input(&ctx, &resp, &rects, off, pal);
         self.text_editor(ui, &rects, off, pal);
@@ -1404,7 +1539,7 @@ impl App {
                         let pc = p.with_clip_rect(rr.intersect(p.clip_rect()));
                         let mut x = rr.min.x - rr.height();
                         while x < rr.max.x {
-                            pc.line_segment([pos2(x, rr.max.y), pos2(x + rr.height(), rr.min.y)], Stroke::new(3.0, Color32::from_white_alpha(16)));
+                            pc.line_segment([pos2(x, rr.max.y), pos2(x + rr.height(), rr.min.y)], Stroke::new(3.0, theme::white_a(16)));
                             x += 12.0;
                         }
                     }

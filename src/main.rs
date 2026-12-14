@@ -28,14 +28,26 @@ fn main() -> eframe::Result<()> {
         Some([x.parse().ok()?, y.parse().ok()?])
     });
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
-    let mut vp = egui::ViewportBuilder::default().with_title("Previ").with_inner_size([1200.0, 820.0]).with_min_inner_size([640.0, 420.0]).with_drag_and_drop(true);
+    // the window comes back where you left it (saved by the app); the first time it's sized to
+    // the screen on the first frame
+    let saved: Option<Vec<f32>> = previ::shell::setting("window").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).filter(|v: &Vec<f32>| v.len() == 5);
+    let size = saved.as_ref().map(|v| [v[2].max(640.0), v[3].max(420.0)]).unwrap_or([1360.0, 900.0]);
+    let mut vp = egui::ViewportBuilder::default().with_title("Previ").with_inner_size(size).with_min_inner_size([640.0, 420.0]).with_drag_and_drop(true);
+    if let Some(v) = &saved {
+        if at.is_none() {
+            vp = vp.with_position([v[0], v[1]]);
+            if v[4] > 0.5 {
+                vp = vp.with_maximized(true);
+            }
+        }
+    }
     if let Some(i) = icon {
         vp = vp.with_icon(std::sync::Arc::new(i));
     }
     if let Some(p) = at {
         vp = vp.with_position(p);
     }
-    let opts = eframe::NativeOptions { viewport: vp, centered: at.is_none(), ..Default::default() };
+    let opts = eframe::NativeOptions { viewport: vp, centered: at.is_none() && saved.is_none(), ..Default::default() };
     eframe::run_native(
         "Previ",
         opts,
