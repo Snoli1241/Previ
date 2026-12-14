@@ -145,6 +145,46 @@ struct OpenGroup {
     got: HashMap<u64, Result<engine::OpenInfo, String>>,
 }
 
+/// Something a context-menu item does.
+#[derive(Clone, Copy)]
+enum Act {
+    RotL,
+    RotR,
+    Dup,
+    Blank(usize),
+    InsertPdf(usize),
+    ExportSel,
+    Delete,
+    EditOn,
+    CopyMark(u64, u64),
+    DupMark(u64, u64),
+    Front(u64, u64),
+    DelMark(u64, u64),
+    Paste(u64),
+}
+
+struct MenuItem {
+    label: String,
+    kbd: &'static str,
+    danger: bool,
+    disabled: bool,
+    /// None draws a separator line
+    act: Option<Act>,
+}
+
+struct Menu {
+    at: Pos2,
+    items: Vec<MenuItem>,
+    t0: f64,
+}
+
+fn item(label: impl Into<String>, kbd: &'static str, act: Act) -> MenuItem {
+    MenuItem { label: label.into(), kbd, danger: false, disabled: false, act: Some(act) }
+}
+fn sep() -> MenuItem {
+    MenuItem { label: String::new(), kbd: "", danger: false, disabled: false, act: None }
+}
+
 pub enum UpdMsg {
     Ready(String),
 }
@@ -216,6 +256,17 @@ pub struct App {
     start_t: f64,
     title: String,
     chars: HashMap<(usize, usize), Vec<[f32; 4]>>,
+    menu: Option<Menu>,
+    /// when each page (by id) first appeared, for the fade-in of new pages and thumbnails
+    seen: HashMap<u64, f64>,
+    page_seen: HashMap<u64, f64>,
+    /// last top of each thumbnail, the offset it is gliding away from, and since when
+    thumb_pos: HashMap<u64, (f32, f32, f64)>,
+    /// pages fading out before they're removed
+    deleting: Option<(HashSet<u64>, f64)>,
+    /// pages turning after a rotate: previous rotation, degrees turned, start time
+    spins: HashMap<u64, (u16, f32, f64)>,
+    now: f64,
     chars_req: HashSet<(usize, usize)>,
     doc_t0: f64,
 }
@@ -294,6 +345,13 @@ impl App {
             start_t: -1.0,
             title: String::new(),
             chars: HashMap::new(),
+            menu: None,
+            seen: HashMap::new(),
+            page_seen: HashMap::new(),
+            thumb_pos: HashMap::new(),
+            deleting: None,
+            spins: HashMap::new(),
+            now: 0.0,
             chars_req: HashSet::new(),
             doc_t0: -10.0,
         };
@@ -352,27 +410,24 @@ impl App {
     }
     /// Page rectangles in content space (logical px), snapped to device pixels.
     fn layout(&self, z: f32, ppp: f32) -> (Vec<Rect>, Vec2) {
+        // Same as the web version: pages in one column, centred when they fit (with 28px
+        // padding each side), otherwise starting 28px from the left; 28px above the first page
+        // (76px in edit mode), 18px between pages and 45% of the view height after the last.
         let vw = self.view.width().max(100.0);
         let vh = self.view.height().max(100.0);
         let snap = |v: f32| (v * ppp).round() / ppp;
-        // enough room above the first page and below the last one that either can sit in the
-        // middle of the view, so zooming always shrinks towards the centre
-        let first_h = self.pages.first().map(|p| self.disp(p).1 * z * PX).unwrap_or(0.0);
-        let last_h = self.pages.last().map(|p| self.disp(p).1 * z * PX).unwrap_or(0.0);
-        let top = (PAD + self.top_extra).max((vh - first_h) / 2.0);
-        let bottom = (vh * 0.45).max((vh - last_h) / 2.0);
-        let maxw = self.pages.iter().map(|p| snap(self.disp(p).0 * z * PX)).fold(0.0f32, f32::max);
-        let content_w = (maxw + 2.0 * PAD).max(vw);
-        // every page is centred on the same vertical line, whatever its size
-        let mut y = top;
+        let mut y = PAD + self.top_extra;
+        let mut max_row = vw;
         let mut out = Vec::with_capacity(self.pages.len());
         for pg in &self.pages {
             let (w, h) = self.disp(pg);
             let (w, h) = (snap(w * z * PX), snap(h * z * PX));
-            out.push(Rect::from_min_size(pos2(snap((content_w - w) / 2.0), snap(y)), vec2(w, h)));
+            max_row = max_row.max(w + 2.0 * PAD);
+            let x = if w <= vw - 2.0 * PAD { snap((vw - w) / 2.0) } else { PAD };
+            out.push(Rect::from_min_size(pos2(x, snap(y)), vec2(w, h)));
             y += h + GAP;
         }
-        let total = vec2(content_w, y - GAP + bottom);
+        let total = vec2(max_row, y - GAP + vh * 0.45);
         (out, total)
     }
     /// A page's width in device pixels at render level `lv` (zoom × 100 000), computed exactly
@@ -389,33 +444,42 @@ impl App {
         let max = (total - self.view.size()).max(Vec2::ZERO);
         self.scroll = self.scroll.clamp(Vec2::ZERO, max);
     }
-    fn anchor_at(&self, rects: &[Rect], vx: f32, vy: f32) -> Option<Anchor> {
+    /// The zoom anchor, like the web version's startSession: the point under (vx, vy) is held
+    /// still while zooming. If that point is beside or below the page it is moved onto the
+    /// page's edge, so zooming never drifts into the empty space around a page.
+    fn anchor_at(&self, rects: &[Rect], mut vx: f32, mut vy: f32) -> Option<Anchor> {
         if rects.is_empty() {
             return None;
         }
-        let c = self.scroll + vec2(vx, vy);
-        let i = Self::page_at(rects, c.y);
+        let x = self.scroll.x + vx;
+        let y = self.scroll.y + vy;
+        let i = Self::page_at(rects, y);
         let r = rects[i];
-        Some(Anchor { page: i, fx: ((c.x - r.min.x) / r.width()).clamp(0.0, 1.0), fy: ((c.y - r.min.y) / r.height()).clamp(0.0, 1.0), vx, vy })
+        if x < r.min.x {
+            vx += r.min.x - x;
+        } else if x > r.max.x {
+            vx -= x - r.max.x;
+        }
+        if y > r.max.y {
+            vy -= y - r.max.y;
+        }
+        let cl = |v: f32| v.clamp(0.0, 1.0);
+        Some(Anchor { page: i, fx: cl((x - r.min.x) / r.width()), fy: cl((y - r.min.y) / r.height()), vx, vy })
     }
     fn apply_zoom(&mut self, z: f32, a: Option<Anchor>, ppp: f32) {
-        self.zoom = z.clamp(0.1, 8.0);
+        self.zoom = z.clamp(0.1, 6.0);
         let (rects, total) = self.layout(self.zoom, ppp);
         if let Some(a) = a {
             if let Some(r) = rects.get(a.page) {
-                let px = r.min.x + a.fx * r.width();
-                let py = r.min.y + a.fy * r.height();
-                self.scroll = vec2(px - a.vx, py - a.vy);
+                self.scroll = vec2(r.min.x + a.fx * r.width() - a.vx, r.min.y + a.fy * r.height() - a.vy);
             }
         }
-        // keep the page centred horizontally
-        self.scroll.x = ((total.x - self.view.width()) / 2.0).max(0.0);
         self.clamp_scroll(total);
         self.scroll = (self.scroll * ppp).round() / ppp;
     }
     /// Smoothly zooms to `to`, keeping the page under the view centre (or `a`) in place.
     fn zoom_to(&mut self, ctx: &Context, to: f32, a: Option<Anchor>, dur: f64) {
-        let to = to.clamp(0.1, 8.0);
+        let to = to.clamp(0.1, 6.0);
         let now = ctx.input(|i| i.time);
         let ppp = ctx.pixels_per_point();
         let anchor = match (&self.anim, a) {
@@ -444,7 +508,7 @@ impl App {
         let (w, h) = self.disp(pg);
         let fw = (self.view.width() - 64.0) / (w * PX);
         match f {
-            Fit::Width => fw.min(3.0),
+            Fit::Width => fw.min(1.6),
             Fit::Page => fw.min((self.view.height() - 48.0) / (h * PX)).min(3.0),
         }
         .max(0.1)
@@ -456,12 +520,11 @@ impl App {
         let (rects, _) = self.layout(self.zoom, ppp);
         let a = rects.get(self.cur).map(|r| {
             let top = r.min.y - self.scroll.y;
-            if f == Fit::Page {
-                Anchor { page: self.cur, fx: 0.5, fy: 0.5, vx: self.view.width() / 2.0, vy: self.view.height() / 2.0 }
-            } else if top >= -4.0 {
+            if f == Fit::Page || top >= -4.0 {
+                // bring the page's top to 20px below the bar
                 Anchor { page: self.cur, fx: 0.5, fy: 0.0, vx: self.view.width() / 2.0, vy: 20.0 }
             } else {
-                self.anchor_at(&rects, self.view.width() / 2.0, self.view.height() / 2.0).unwrap()
+                self.anchor_at(&rects, self.view.width() / 2.0, (self.view.height() / 2.0).min(120.0)).unwrap()
             }
         });
         self.zoom_to(ctx, z, a, if animate { 0.24 } else { 0.0 });
@@ -472,7 +535,7 @@ impl App {
         }
         let i = i.min(self.pages.len() - 1);
         let (rects, total) = self.layout(self.zoom, ctx.pixels_per_point());
-        self.scroll.y = rects[i].min.y - 16.0;
+        self.scroll.y = rects[i].min.y - 18.0;
         self.clamp_scroll(total);
         self.cur = i;
         self.page_input = (i + 1).to_string();
@@ -554,6 +617,12 @@ impl App {
         self.tiles.clear();
         self.thumbs.clear();
         self.index.clear();
+        self.seen.clear();
+        self.page_seen.clear();
+        self.thumb_pos.clear();
+        self.spins.clear();
+        self.deleting = None;
+        self.menu = None;
         self.undo.clear();
         self.redo.clear();
         self.sel.clear();
@@ -631,7 +700,9 @@ impl App {
             return;
         }
         self.snapshot();
+        let now = self.now;
         for p in self.pages.iter_mut().filter(|p| t.contains(&p.id)) {
+            self.spins.insert(p.id, (p.rot, if d == 90 { 90.0 } else { -90.0 }, now));
             p.rot = (p.rot + d) % 360;
         }
     }
@@ -643,11 +714,47 @@ impl App {
         if t.len() >= self.pages.len() {
             return self.toast(ctx, "A PDF needs at least one page");
         }
+        // fade them out first, then remove (finish_delete)
+        if self.deleting.is_none() {
+            self.deleting = Some((t.into_iter().collect(), ctx.input(|i| i.time)));
+            ctx.request_repaint();
+        }
+    }
+    fn finish_delete(&mut self, ctx: &Context) {
+        let Some((ids, t0)) = &self.deleting else { return };
+        if self.now - t0 < 0.16 {
+            ctx.request_repaint();
+            return;
+        }
+        let ids = ids.clone();
+        self.deleting = None;
         self.snapshot();
-        self.pages.retain(|p| !t.contains(&p.id));
+        self.pages.retain(|p| !ids.contains(&p.id));
         self.sel.clear();
-        self.cur = self.cur.min(self.pages.len() - 1);
-        self.toast(ctx, format!("Deleted {} page{} · Ctrl+Z to undo", t.len(), if t.len() > 1 { "s" } else { "" }));
+        self.cur = self.cur.min(self.pages.len().saturating_sub(1));
+        self.toast(ctx, format!("Deleted {} page{} · Ctrl Z to undo", ids.len(), if ids.len() > 1 { "s" } else { "" }));
+    }
+    /// A page's turn in progress: (previous rotation, degrees turned so far).
+    fn spin_at(&self, id: u64, now: f64) -> Option<(u16, f32)> {
+        let (old, delta, t0) = *self.spins.get(&id)?;
+        let t = ((now - t0) / 0.34) as f32;
+        (t < 1.0).then(|| (old, delta * theme::bezier(0.34, 1.3, 0.5, 1.0, t)))
+    }
+    /// Draws the page's previous rendering turning into its new orientation inside `r`.
+    fn draw_spin(&self, p: &Painter, r: Rect, s: usize, idx: usize, (old, ang): (u16, f32)) {
+        let key = ThumbKey { src: s as u32, idx: idx as u32, rot: old };
+        let Some(t) = self.thumbs.get(&key) else { return };
+        // the old picture has the old proportions: width and height swapped
+        let size = vec2(r.height(), r.width());
+        let rot = emath::Rot2::from_angle(ang.to_radians());
+        let c = r.center();
+        let mut mesh = egui::epaint::Mesh::with_texture(t.tex.id());
+        let corners = [(-0.5, -0.5, 0.0, 0.0), (0.5, -0.5, 1.0, 0.0), (0.5, 0.5, 1.0, 1.0), (-0.5, 0.5, 0.0, 1.0)];
+        for (x, y, u, v) in corners {
+            mesh.vertices.push(egui::epaint::Vertex { pos: c + rot * vec2(x * size.x, y * size.y), uv: pos2(u, v), color: Color32::WHITE });
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+        p.add(mesh);
     }
     fn duplicate_pages(&mut self) {
         let t = self.targets();

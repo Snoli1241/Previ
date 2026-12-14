@@ -3,6 +3,15 @@
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        self.now = ctx.input(|i| i.time);
+        self.finish_delete(ctx);
+        if self.page_seen.len() != self.pages.len() {
+            let now = self.now;
+            for p in &self.pages {
+                self.page_seen.entry(p.id).or_insert(now);
+                self.seen.entry(p.id).or_insert(now);
+            }
+        }
         if cfg!(debug_assertions) && std::env::var_os("PREVI_FRAMES").is_some() && self.frame % 30 == 0 {
             eprintln!("frame {} t={:.2}", self.frame, ctx.input(|i| i.time));
         }
@@ -18,6 +27,8 @@ impl eframe::App for App {
         self.edit_toolbar(ctx, &pal);
         self.find_bar(ctx, &pal);
         self.overlays(ctx, &pal);
+        self.menu_overlay(ctx, &pal);
+        tooltip_overlay(ctx, &pal);
         self.export_dialog(ctx, &pal);
         self.confirm_dialog(ctx, &pal);
         self.renders(ctx);
@@ -64,7 +75,11 @@ fn ibtn(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool) -> R
 }
 
 fn ibtn_sized(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool, size: f32) -> Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(size, size), if enabled { Sense::click() } else { Sense::hover() });
+    ibtn_sized_w(ui, pal, ic, tip, enabled, on, vec2(size, size))
+}
+
+fn ibtn_sized_w(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool, size: Vec2) -> Response {
+    let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let (dy, op) = rise();
     let r = r.translate(vec2(0.0, dy));
     let (h, press, isc, down) = btn_motion(ui, &resp, enabled);
@@ -78,6 +93,7 @@ fn ibtn_sized(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool
     let br = Rect::from_center_size(r.center(), r.size() * press);
     let p = ui.painter();
     p.rect_filled(br, 8.0, bg.gamma_multiply(op));
+    let br = Rect::from_center_size(br.center(), vec2(br.height(), br.height()));
     let c = if on { pal.acc } else { pal.ink };
     let c = c.gamma_multiply(op * if enabled { 1.0 } else { 0.35 });
     // the zoom-in plus turns a quarter on hover, rotate icons lean the way they turn
@@ -88,11 +104,7 @@ fn ibtn_sized(ui: &mut Ui, pal: &Pal, ic: Ic, tip: &str, enabled: bool, on: bool
         _ => 0.0,
     };
     theme::icon_t(p, br, ic, c, isc * press, ang);
-    if !tip.is_empty() {
-        resp.on_hover_text(tip)
-    } else {
-        resp
-    }
+    resp.tip(tip)
 }
 
 /// A text button, optionally with a leading icon.
@@ -215,7 +227,7 @@ impl App {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 set_rise(rise_at(0.0));
-                if ibtn(ui, pal, Ic::Sidebar, "Toggle sidebar (Ctrl+B)", true, false).clicked() {
+                if ibtn(ui, pal, Ic::Sidebar, "Toggle sidebar (Ctrl B)", true, false).clicked() {
                     self.sidebar = !self.sidebar;
                 }
                 set_rise((0.0, 1.0));
@@ -276,22 +288,22 @@ impl App {
             ui.scope_builder(UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 set_rise(rise_at(0.1));
-                if tbtn(ui, pal, None, "Export", Btn::Primary, has, false).on_hover_text("Export (Ctrl+E)").clicked() {
+                if tbtn(ui, pal, None, "Export", Btn::Primary, has, false).tip("Export (Ctrl E)").clicked() {
                     self.open_export();
                 }
                 set_rise(rise_at(0.05));
-                let er = tbtn(ui, pal, Some(Ic::Edit), "Edit", Btn::Ghost, has, self.edit).on_hover_text("Edit mode (E)");
+                let er = tbtn(ui, pal, Some(Ic::Edit), "Edit", Btn::Ghost, has, self.edit).tip("Edit mode (E)");
                 if er.clicked() {
                     let e = !self.edit;
                     self.set_edit(ctx, e);
                 }
-                if tbtn(ui, pal, Some(Ic::Open), "Open", Btn::Plain, true, false).on_hover_text("Open (Ctrl+O)").clicked() {
+                if tbtn(ui, pal, Some(Ic::Open), "Open", Btn::Plain, true, false).tip("Open (Ctrl O)").clicked() {
                     self.open_dialog(None);
                 }
                 if doc_t > 0.0 {
                     let (dy, op) = rise_at(0.05);
                     set_rise((dy, op * doc_t));
-                    if ibtn(ui, pal, Ic::Search, "Find (Ctrl+F)", true, self.find.open).clicked() {
+                    if ibtn(ui, pal, Ic::Search, "Find (Ctrl F)", true, self.find.open).clicked() {
                         self.find.open = !self.find.open;
                         self.find.focus = self.find.open;
                     }
@@ -310,7 +322,7 @@ impl App {
                             let h = theme::anim(ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
                             ui.painter().rect_filled(r, 8.0, theme::lerp_c(Color32::TRANSPARENT, pal.hover, h));
                             ui.painter().text(r.center(), Align2::CENTER_CENTER, pct, FontId::proportional(12.5), pal.mute);
-                            if resp.on_hover_text("Fit page / fit width (Ctrl+0)").clicked() {
+                            if resp.tip("Fit page / fit width (Ctrl 0)").clicked() {
                                 let f = if self.fit == Some(Fit::Page) { Fit::Width } else { Fit::Page };
                                 self.do_fit(ctx, f, true);
                             }
@@ -329,45 +341,52 @@ impl App {
     // ------------------------------------------------------------ sidebar
 
     fn side_panel(&mut self, ctx: &Context, pal: &Pal) {
-        let t = ctx.animate_bool_with_time(Id::new("side_anim"), self.sidebar, 0.24);
-        if t <= 0.0 {
+        // width and fade follow the web version: .28s ease, collapsing to nothing
+        let t = theme::anim(ctx, Id::new("side_w"), if self.sidebar { 1.0 } else { 0.0 }, 0.28, theme::ease_out);
+        if t <= 0.001 {
             return;
         }
-        let w = 196.0 * ease(t);
+        let w = (196.0 * t).round().max(1.0);
         SidePanel::left("side").exact_width(w).resizable(false).show_separator_line(false).frame(Frame::NONE.fill(pal.panel)).show(ctx, |ui| {
             let full = ui.max_rect();
-            ui.painter().vline(full.max.x, full.y_range(), Stroke::new(1.0, pal.line));
+            ui.painter().vline(full.max.x - 0.5, full.y_range(), Stroke::new(1.0, pal.line.gamma_multiply(t)));
             ui.multiply_opacity(t);
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new("Pages").size(11.5).color(pal.mute).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(16.0);
-                    ui.label(RichText::new(self.pages.len().to_string()).size(11.5).color(pal.faint));
-                });
-            });
-            if self.edit && !self.pages.is_empty() {
-                TopBottomPanel::bottom("side_acts").frame(Frame::NONE.inner_margin(Margin::symmetric(8, 8))).show_inside(ui, |ui| {
+            ui.set_clip_rect(full);
+            // header: "Pages" and the count
+            let (hr, _) = ui.allocate_exact_size(vec2(196.0, 34.0), Sense::hover());
+            let hy = hr.min.y + 14.0 + 7.0;
+            ui.painter().text(pos2(hr.min.x + 16.0, hy), Align2::LEFT_CENTER, "Pages", FontId::new(11.5, FontFamily::Name("medium".into())), pal.mute);
+            if !self.pages.is_empty() {
+                ui.painter().text(pos2(hr.min.x + 196.0 - 16.0, hy), Align2::RIGHT_CENTER, self.pages.len().to_string(), FontId::new(11.5, FontFamily::Name("medium".into())), pal.faint);
+            }
+            // page actions slide up from the bottom in edit mode
+            let a = theme::anim(ctx, Id::new("side_acts"), if self.edit && !self.pages.is_empty() { 1.0 } else { 0.0 }, 0.3, theme::ease_out);
+            if a > 0.001 {
+                let h = (90.0 * a).round();
+                TopBottomPanel::bottom("side_acts").exact_height(h).show_separator_line(false).frame(Frame::NONE).show_inside(ui, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().hline(r.x_range(), r.min.y + 0.5, Stroke::new(1.0, pal.line.gamma_multiply(a)));
+                    ui.set_clip_rect(r);
+                    ui.multiply_opacity(a);
+                    let dy = 8.0 * (1.0 - a);
+                    let inner = Rect::from_min_size(pos2(r.min.x + 8.0, r.min.y + 8.0 + dy), vec2(196.0 - 16.0, 74.0));
                     let n = self.sel.len();
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(if n > 0 { format!("{n} page{} selected", if n > 1 { "s" } else { "" }) } else { format!("Page {}", self.cur + 1) }).size(11.5).color(pal.mute));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_space(6.0);
-                        if ibtn(ui, pal, Ic::RotL, "Rotate left ([)", true, false).clicked() {
-                            self.rotate(270);
+                    let info = if n > 0 { format!("{n} page{} selected", if n > 1 { "s" } else { "" }) } else { format!("Page {}", self.cur + 1) };
+                    ui.painter().text(pos2(inner.center().x, inner.min.y + 10.0), Align2::CENTER_CENTER, info, FontId::proportional(11.0), pal.mute);
+                    let bw = (inner.width() - 6.0) / 4.0;
+                    let acts = [(Ic::RotL, "Rotate left ([)"), (Ic::RotR, "Rotate right (])"), (Ic::Dup, "Duplicate (Ctrl D)"), (Ic::Trash, "Delete (Del)")];
+                    for (k, (ic, tip)) in acts.iter().enumerate() {
+                        let br = Rect::from_min_size(pos2(inner.min.x + k as f32 * (bw + 2.0), inner.min.y + 24.0), vec2(bw, 32.0));
+                        let clicked = ui.scope_builder(UiBuilder::new().max_rect(br), |ui| ibtn_sized_w(ui, pal, *ic, tip, true, false, vec2(bw, 32.0)).clicked()).inner;
+                        if clicked {
+                            match k {
+                                0 => self.rotate(270),
+                                1 => self.rotate(90),
+                                2 => self.duplicate_pages(),
+                                _ => self.delete_pages(ctx),
+                            }
                         }
-                        if ibtn(ui, pal, Ic::RotR, "Rotate right (])", true, false).clicked() {
-                            self.rotate(90);
-                        }
-                        if ibtn(ui, pal, Ic::Dup, "Duplicate (Ctrl+D)", true, false).clicked() {
-                            self.duplicate_pages();
-                        }
-                        if ibtn(ui, pal, Ic::Trash, "Delete (Del)", true, false).clicked() {
-                            self.delete_pages(ctx);
-                        }
-                    });
+                    }
                 });
             }
             self.thumb_list(ui, pal);
@@ -376,100 +395,134 @@ impl App {
 
     fn thumb_list(&mut self, ui: &mut Ui, pal: &Pal) {
         let ctx = ui.ctx().clone();
-        // layout
+        let now = ctx.input(|i| i.time);
+        // layout, as in the web version: 132px wide (portrait pages narrower), 6px to the number,
+        // 14px between items, 10px padding on top and 24px below
         let mut tops = Vec::with_capacity(self.pages.len());
-        let mut y = 8.0;
         let mut sizes = Vec::with_capacity(self.pages.len());
+        let mut y = 10.0;
         for pg in &self.pages {
             let (w, h) = self.disp(pg);
             let tw = if w >= h { 132.0 } else { (132.0 * w / h).round() };
             let th = (tw * h / w).round();
             tops.push(y);
             sizes.push(vec2(tw, th));
-            y += th + 30.0;
+            y += th + 6.0 + 16.0 + 14.0;
         }
-        let total = y + 10.0;
-        let mut sa = ScrollArea::vertical().id_salt("thumbs").auto_shrink([false, false]);
+        let total = y - 14.0 + 24.0;
+        let mut sa = ScrollArea::vertical().id_salt("thumbs").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
         if let Some(i) = self.side_reveal.take() {
             if let Some(t) = tops.get(i) {
                 sa = sa.vertical_scroll_offset((t - 120.0).max(0.0));
             }
         }
         let mut clicked: Option<(usize, Modifiers)> = None;
-        let mut menu_for: Option<usize> = None;
+        let mut menu_for: Option<(usize, Pos2)> = None;
         let mut drag_start: Option<usize> = None;
         let mut drag_over: Option<usize> = None;
         let mut released = false;
+        let mut empty_click = false;
         let mut thumb_wants: Vec<ThumbKey> = vec![];
+        let deleting = self.deleting.clone();
         sa.show_viewport(ui, |ui, vp| {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), total), Sense::hover());
+            let (rect, bg_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total), Sense::click());
+            if bg_resp.clicked() {
+                empty_click = true;
+            }
             let mut painter = ui.painter().clone();
-            let now = ctx.input(|i| i.time);
-            let open_k = theme::ease_out(((now - self.doc_t0) / 0.6) as f32);
+            let open_k = theme::ease_out(((now - self.doc_t0) / 0.5) as f32);
             if open_k < 1.0 {
                 painter.set_opacity(open_k);
-                ctx.request_repaint();
             }
-            let first = tops.partition_point(|t| *t + 300.0 < vp.min.y);
+            let first = tops.partition_point(|t| *t + 400.0 < vp.min.y);
             let ptr = ctx.input(|i| i.pointer.hover_pos());
             for i in first..self.pages.len() {
-                if tops[i] > vp.max.y + 200.0 {
+                if tops[i] > vp.max.y + 300.0 {
                     break;
                 }
                 let pg = &self.pages[i];
+                let id = pg.id;
                 let sz = sizes[i];
-                let box_r = Rect::from_min_size(pos2(rect.center().x - sz.x / 2.0, rect.min.y + tops[i]), sz);
-                let item = box_r.expand2(vec2(10.0, 6.0)).with_max_y(box_r.max.y + 22.0);
-                let resp = ui.interact(item, Id::new(("th", pg.id)), Sense::click_and_drag());
-                let sel = self.sel.contains(&pg.id);
-                let hov = theme::anim(&ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
-                let rise_k = theme::ease_out(((now - self.doc_t0 - 0.03 * (i.min(8) as f64)) / 0.4) as f32);
-                let lift = vec2(0.0, -2.0 * hov + 10.0 * (1.0 - rise_k));
-                let br = box_r.translate(lift);
-                let dragged = matches!(&self.drag, Drag::Thumbs { ids, .. } if ids.contains(&pg.id));
-                let alpha = if dragged { 0.35 } else { 1.0 };
-                if sel {
-                    painter.add(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: pal.acc.gamma_multiply(0.35) }.as_shape(br, 4));
-                    painter.rect_stroke(br.expand(2.0), 5.0, Stroke::new(2.0, pal.acc), StrokeKind::Outside);
-                } else {
-                    painter.add(egui::epaint::Shadow { offset: [0, 2], blur: (4.0 + 8.0 * hov) as u8, spread: 0, color: Color32::from_black_alpha((30.0 + 40.0 * hov) as u8) }.as_shape(br, 3));
+                // reorder slide (FLIP): when a thumbnail's place changes, it glides there
+                let target = tops[i];
+                let entry = self.thumb_pos.entry(id).or_insert((target, 0.0, -10.0));
+                if (entry.0 - target).abs() > 0.5 {
+                    let cur_off = entry.1 * (1.0 - theme::ease_out(((now - entry.2) / 0.38) as f32));
+                    *entry = (target, entry.0 + cur_off - target, now);
                 }
-                painter.rect_filled(br, 3.0, Color32::WHITE.gamma_multiply(alpha));
+                let flip = entry.1 * (1.0 - theme::ease_out(((now - entry.2) / 0.38) as f32));
+                if flip.abs() > 0.1 {
+                    ctx.request_repaint();
+                }
+                // new thumbnails rise in
+                let seen = *self.seen.entry(id).or_insert(now);
+                let rise = theme::ease_out(((now - seen) / 0.4) as f32);
+                if rise < 1.0 {
+                    ctx.request_repaint();
+                }
+                let del_k = deleting.as_ref().filter(|(ids, _)| ids.contains(&id)).map(|(_, t0)| theme::ease_out(((now - t0) / 0.22) as f32)).unwrap_or(0.0);
+                let top = rect.min.y + target + flip + 10.0 * (1.0 - rise);
+                let box_r = Rect::from_min_size(pos2((rect.center().x - sz.x / 2.0).round(), top.round()), sz);
+                let item = Rect::from_min_max(box_r.min - vec2(10.0, 4.0), pos2(box_r.max.x + 10.0, box_r.max.y + 6.0 + 16.0 + 4.0));
+                let resp = ui.interact(item, Id::new(("th", id)), Sense::click_and_drag());
+                let sel = self.sel.contains(&id);
+                let cur = i == self.cur;
+                let hov = theme::anim(&ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                let sel_t = theme::anim(&ctx, resp.id.with("s"), if sel { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                let cur_t = theme::anim(&ctx, resp.id.with("c"), if cur { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                let dragged = matches!(&self.drag, Drag::Thumbs { ids, .. } if ids.contains(&id));
+                let alpha = rise * (1.0 - del_k) * if dragged { 0.3 } else { 1.0 };
+                let mut p = painter.clone();
+                p.multiply_opacity(alpha);
+                let scale = 1.0 - 0.08 * del_k;
+                let br = Rect::from_center_size(box_r.center() + vec2(0.0, -2.0 * hov), box_r.size() * scale);
+                // shadows: a hairline ring and a soft drop shadow that deepens on hover; selected
+                // thumbnails get an accent ring and glow instead
+                let soft = |off: f32, blur: f32, spread: f32, c: Color32| {
+                    let r = br.translate(vec2(0.0, off)).shrink(spread);
+                    egui::epaint::Shadow { offset: [0, 0], blur: blur as u8, spread: 0, color: c }.as_shape(r, 4)
+                };
+                p.add(soft(1.0, 3.0, 0.0, Color32::from_black_alpha((26.0 * (1.0 - hov) * (1.0 - sel_t)) as u8)));
+                p.add(soft(8.0, 20.0, 8.0, Color32::from_black_alpha((89.0 * hov * (1.0 - sel_t)) as u8)));
+                p.add(soft(6.0 + 4.0 * hov, 18.0 + 4.0 * hov, 6.0 + 2.0 * hov, pal.acc.gamma_multiply(0.75 * sel_t)));
+                p.rect_filled(br, 4.0, Color32::WHITE);
                 if let Some((s, idx)) = pg.src {
                     let k = ThumbKey { src: s as u32, idx: idx as u32, rot: pg.rot };
-                    if let Some(t) = self.thumbs.get(&k) {
-                        painter.image(t.tex.id(), br, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+                    if let Some(spin) = self.spin_at(id, now) {
+                        self.draw_spin(&p, br, s, idx, spin);
+                    } else if let Some(t) = self.thumbs.get(&k) {
+                        p.image(t.tex.id(), br, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     } else {
                         thumb_wants.push(k);
                     }
+                    if !self.thumbs.contains_key(&k) {
+                        thumb_wants.push(k);
+                    }
                 }
-                painter.rect_stroke(br, 3.0, Stroke::new(1.0, pal.line), StrokeKind::Inside);
-                let cur = i == self.cur;
+                p.rect_stroke(br, 4.0, Stroke::new(1.0 + sel_t, theme::lerp_c(pal.line2, pal.acc, sel_t)), StrokeKind::Outside);
+                // page number pill
                 let label = (i + 1).to_string();
-                let lc = if sel { pal.on_acc } else if cur { pal.ink } else { pal.faint };
-                let g = painter.layout_no_wrap(label, FontId::proportional(11.5), lc);
-                let lr = Rect::from_center_size(pos2(br.center().x, box_r.max.y + 12.0), g.size() + vec2(12.0, 4.0));
-                if sel {
-                    painter.rect_filled(lr, 5.0, pal.acc);
-                } else if cur {
-                    painter.rect_filled(lr, 5.0, pal.hover);
-                }
-                painter.galley(lr.center() - g.size() / 2.0, g, lc);
+                let fc = theme::lerp_c(theme::lerp_c(pal.faint, pal.ink, cur_t), pal.on_acc, sel_t);
+                let font = if cur || sel { FontId::new(11.0, FontFamily::Name("medium".into())) } else { FontId::proportional(11.0) };
+                let g = p.layout_no_wrap(label, font, fc);
+                let lr = Rect::from_center_size(pos2(box_r.center().x, box_r.max.y + 6.0 + 8.0), vec2(g.size().x + 14.0, 16.0));
+                let pill = theme::lerp_c(theme::lerp_c(Color32::TRANSPARENT, pal.hover, cur_t), pal.acc, sel_t);
+                p.rect_filled(lr, 6.0, pill);
+                p.galley(lr.center() - g.size() / 2.0, g, fc);
                 if resp.clicked() {
                     clicked = Some((i, ctx.input(|i| i.modifiers)));
                 }
                 if resp.secondary_clicked() {
-                    menu_for = Some(i);
+                    menu_for = Some((i, resp.interact_pointer_pos().unwrap_or(item.center())));
                 }
                 if self.edit && resp.drag_started() {
                     drag_start = Some(i);
                 }
-                resp.context_menu(|ui| {
-                    self.page_menu(ui, i);
-                });
+                if resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::Default);
+                }
             }
             if let (Drag::Thumbs { .. }, Some(p)) = (&self.drag, ptr) {
-                // drop position: before the first thumb whose middle is below the pointer
                 let rel = p.y - rect.min.y;
                 let mut at = self.pages.len();
                 for (k, t) in tops.iter().enumerate() {
@@ -479,19 +532,24 @@ impl App {
                     }
                 }
                 drag_over = Some(at);
-                let ly = if at < tops.len() { rect.min.y + tops[at] - 9.0 } else { rect.min.y + total - 18.0 };
-                painter.line_segment([pos2(rect.min.x + 24.0, ly), pos2(rect.max.x - 24.0, ly)], Stroke::new(3.0, pal.acc));
-                // autoscroll near the edges
-                if p.y < vp.min.y + rect.min.y + 40.0 || p.y > ui.clip_rect().max.y - 40.0 {
-                    ui.scroll_with_delta(vec2(0.0, if p.y < ui.clip_rect().min.y + 40.0 { 8.0 } else { -8.0 }));
+                let ly = if at < tops.len() { rect.min.y + tops[at] - 9.0 } else { rect.min.y + tops.last().copied().unwrap_or(0.0) + sizes.last().map(|s| s.y).unwrap_or(0.0) + 6.0 + 16.0 + 6.0 };
+                let lr = Rect::from_min_max(pos2(rect.min.x + 24.0, ly - 1.5), pos2(rect.max.x - 24.0, ly + 1.5));
+                painter.rect_filled(lr.expand(3.0), 5.0, pal.acc_soft);
+                painter.rect_filled(lr, 2.0, pal.acc);
+                let clip = ui.clip_rect();
+                if p.y < clip.min.y + 40.0 {
+                    ui.scroll_with_delta(vec2(0.0, 12.0));
+                } else if p.y > clip.max.y - 40.0 {
+                    ui.scroll_with_delta(vec2(0.0, -12.0));
                 }
+                ctx.request_repaint();
             }
             released = ctx.input(|i| i.pointer.primary_released());
         });
         self.side_thumb_wants = thumb_wants;
         if let Some((i, m)) = clicked {
             let id = self.pages[i].id;
-            if m.shift {
+            if m.shift && self.sel_anchor.is_some() {
                 if let Some(a) = self.sel_anchor.and_then(|a| self.pages.iter().position(|p| p.id == a)) {
                     self.sel = self.pages[a.min(i)..=a.max(i)].iter().map(|p| p.id).collect();
                 }
@@ -510,13 +568,16 @@ impl App {
                 self.goto(&ctx, i);
                 self.side_reveal = None;
             }
+        } else if empty_click {
+            self.sel.clear();
         }
-        if let Some(i) = menu_for {
+        if let Some((i, at)) = menu_for {
             let id = self.pages[i].id;
             if !self.sel.contains(&id) {
                 self.sel = [id].into();
                 self.sel_anchor = Some(id);
             }
+            self.page_menu(&ctx, i, at);
         }
         if let Some(i) = drag_start {
             let id = self.pages[i].id;
@@ -545,52 +606,169 @@ impl App {
         }
     }
 
-    fn page_menu(&mut self, ui: &mut Ui, i: usize) {
-        let ctx = ui.ctx().clone();
+    /// The right-click menu for pages (sidebar), with the web version's items.
+    fn page_menu(&mut self, ctx: &Context, i: usize, at: Pos2) {
         let n = self.sel.len().max(1);
         let many = if n > 1 { format!(" {n} pages") } else { String::new() };
-        if !self.edit {
-            if ui.button(format!("Export{}…", if n > 1 { &many } else { " page" })).clicked() {
-                self.open_export_sel();
-                ui.close_menu();
+        let export = format!("Export{}…", if n > 1 { many.as_str() } else { " page" });
+        let items = if !self.edit {
+            vec![item(export, "Ctrl E", Act::ExportSel), sep(), item("Edit pages", "E", Act::EditOn)]
+        } else {
+            let last = self.last_selected().max(i);
+            vec![
+                item("Rotate left", "[", Act::RotL),
+                item("Rotate right", "]", Act::RotR),
+                item(format!("Duplicate{many}"), "Ctrl D", Act::Dup),
+                sep(),
+                item("Insert blank page after", "", Act::Blank(last)),
+                item("Insert PDF after…", "", Act::InsertPdf(last + 1)),
+                sep(),
+                item(export, "", Act::ExportSel),
+                sep(),
+                MenuItem { danger: true, ..item(format!("Delete{many}"), "Del", Act::Delete) },
+            ]
+        };
+        self.menu = Some(Menu { at, items, t0: ctx.input(|i| i.time) });
+    }
+
+    /// The right-click menu on a page in edit mode: for a mark, or for the page.
+    fn view_menu(&mut self, ctx: &Context, at: Pos2) {
+        let Some((pid, mark)) = self.ctx_target else { return };
+        let Some(i) = self.pages.iter().position(|p| p.id == pid) else { return };
+        let items = if let Some(mid) = mark {
+            self.mark_sel = Some((pid, mid));
+            vec![
+                item("Copy", "Ctrl C", Act::CopyMark(pid, mid)),
+                item("Duplicate", "Ctrl D", Act::DupMark(pid, mid)),
+                item("Bring to front", "", Act::Front(pid, mid)),
+                sep(),
+                MenuItem { danger: true, ..item("Delete", "Del", Act::DelMark(pid, mid)) },
+            ]
+        } else {
+            self.sel = [pid].into();
+            vec![
+                MenuItem { disabled: self.clip.is_none(), ..item("Paste", "Ctrl V", Act::Paste(pid)) },
+                sep(),
+                item("Rotate page right", "]", Act::RotR),
+                item("Insert blank page after", "", Act::Blank(i)),
+                item("Insert PDF after…", "", Act::InsertPdf(i + 1)),
+                sep(),
+                MenuItem { danger: true, ..item("Delete page", "Del", Act::Delete) },
+            ]
+        };
+        self.menu = Some(Menu { at, items, t0: ctx.input(|i| i.time) });
+    }
+
+    fn run_act(&mut self, ctx: &Context, a: Act) {
+        match a {
+            Act::RotL => self.rotate(270),
+            Act::RotR => self.rotate(90),
+            Act::Dup => self.duplicate_pages(),
+            Act::Blank(after) => self.insert_blank(ctx, after),
+            Act::InsertPdf(at) => self.open_dialog(Some(at)),
+            Act::ExportSel => self.open_export_sel(),
+            Act::Delete => self.delete_pages(ctx),
+            Act::EditOn => self.set_edit(ctx, true),
+            Act::CopyMark(pid, mid) => {
+                self.clip = self.mark(pid, mid).cloned();
+                self.toast(ctx, "Copied");
             }
-            if ui.button("Edit pages").clicked() {
-                self.set_edit(&ctx, true);
-                ui.close_menu();
+            Act::DupMark(pid, mid) => {
+                let keep = self.clip.take();
+                self.clip = self.mark(pid, mid).cloned();
+                self.paste_mark(Some(pid));
+                self.clip = keep;
             }
-            return;
+            Act::Front(pid, mid) => {
+                self.snapshot();
+                if let Some(p) = self.page_mut(pid) {
+                    if let Some(k) = p.marks.iter().position(|m| m.id() == mid) {
+                        let m = p.marks.remove(k);
+                        p.marks.push(m);
+                    }
+                }
+            }
+            Act::DelMark(pid, mid) => {
+                self.mark_sel = Some((pid, mid));
+                self.delete_mark();
+            }
+            Act::Paste(pid) => self.paste_mark(Some(pid)),
         }
-        if ui.button("Rotate left").clicked() {
-            self.rotate(270);
-            ui.close_menu();
+    }
+
+    /// Draws the open context menu: springs out from where you clicked, closes on any click
+    /// outside it, Esc or scrolling.
+    fn menu_overlay(&mut self, ctx: &Context, pal: &Pal) {
+        let Some(m) = &self.menu else { return };
+        let now = ctx.input(|i| i.time);
+        let age = (now - m.t0) as f32;
+        let t = theme::spring((age / 0.2).min(1.0));
+        let fade = (age / 0.12).min(1.0);
+        if age < 0.25 {
+            ctx.request_repaint();
         }
-        if ui.button("Rotate right").clicked() {
-            self.rotate(90);
-            ui.close_menu();
+        // measure, then keep it on screen
+        let font = FontId::proportional(13.0);
+        let kfont = FontId::new(11.0, FontFamily::Name("medium".into()));
+        let mut w: f32 = 210.0;
+        let mut h = 10.0;
+        for it in &m.items {
+            if it.act.is_none() {
+                h += 9.0;
+                continue;
+            }
+            let lw = ctx.fonts(|f| f.layout_no_wrap(it.label.clone(), font.clone(), pal.ink).size().x);
+            let kw = if it.kbd.is_empty() { 0.0 } else { ctx.fonts(|f| f.layout_no_wrap(it.kbd.to_string(), kfont.clone(), pal.faint).size().x) + 16.0 };
+            w = w.max(lw + kw + 30.0);
+            h += 32.0;
         }
-        if ui.button(format!("Duplicate{many}")).clicked() {
-            self.duplicate_pages();
-            ui.close_menu();
+        let screen = ctx.screen_rect();
+        let x = m.at.x.min(screen.max.x - w - 8.0);
+        let y = m.at.y.min(screen.max.y - h - 8.0);
+        let origin = m.at;
+        spring_layer(ctx, LayerId::new(Order::Foreground, Id::new("ctxmenu")), origin, t, 0.0, 0.96);
+        let mut chosen = None;
+        let mut inside = false;
+        let r = Area::new(Id::new("ctxmenu")).order(Order::Foreground).fixed_pos(pos2(x, y)).show(ctx, |ui| {
+            ui.multiply_opacity(fade);
+            Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line2)).corner_radius(12).inner_margin(Margin::same(5)).shadow(egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(if pal.dark { 150 } else { 50 }) }).show(ui, |ui| {
+                ui.set_width(w - 10.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (k, it) in m.items.iter().enumerate() {
+                    let Some(act) = it.act else {
+                        let (r, _) = ui.allocate_exact_size(vec2(w - 10.0, 9.0), Sense::hover());
+                        ui.painter().hline(r.shrink2(vec2(6.0, 0.0)).x_range(), r.center().y, Stroke::new(1.0, pal.line));
+                        continue;
+                    };
+                    let (r, resp) = ui.allocate_exact_size(vec2(w - 10.0, 32.0), if it.disabled { Sense::hover() } else { Sense::click() });
+                    let h = theme::anim(ctx, Id::new(("mi", k)), if resp.hovered() && !it.disabled { 1.0 } else { 0.0 }, 0.12, theme::ease_out);
+                    let danger = Color32::from_rgb(229, 72, 77);
+                    let hover_bg = if it.danger { danger.gamma_multiply(0.08) } else { pal.hover };
+                    ui.painter().rect_filled(r, 7.0, theme::lerp_c(Color32::TRANSPARENT, hover_bg, h));
+                    let op = if it.disabled { 0.35 } else { 1.0 };
+                    let c = if it.danger { danger } else { pal.ink };
+                    ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, &it.label, font.clone(), c.gamma_multiply(op));
+                    if !it.kbd.is_empty() {
+                        ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, it.kbd, kfont.clone(), pal.faint.gamma_multiply(op));
+                    }
+                    if resp.clicked() {
+                        chosen = Some(act);
+                    }
+                }
+            });
+        });
+        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+            inside = r.response.rect.contains(p);
         }
-        ui.separator();
-        let last = self.last_selected().max(i);
-        if ui.button("Insert blank page after").clicked() {
-            self.insert_blank(&ctx, last);
-            ui.close_menu();
-        }
-        if ui.button("Insert PDF after…").clicked() {
-            ui.close_menu();
-            self.open_dialog(Some(last + 1));
-        }
-        ui.separator();
-        if ui.button(format!("Export{}…", if n > 1 { &many } else { " page" })).clicked() {
-            self.open_export_sel();
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui.button(RichText::new(format!("Delete{many}")).color(theme::pal(&ctx).danger)).clicked() {
-            self.delete_pages(&ctx);
-            ui.close_menu();
+        let pressed_outside = ctx.input(|i| i.pointer.any_pressed()) && !inside && age > 0.05;
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+        let scrolled = ctx.input(|i| i.smooth_scroll_delta != Vec2::ZERO);
+        if let Some(a) = chosen {
+            self.menu = None;
+            theme::anim_reset(ctx, Id::new("menu"));
+            self.run_act(ctx, a);
+        } else if pressed_outside || esc || scrolled {
+            self.menu = None;
         }
     }
 
@@ -677,12 +855,13 @@ impl App {
         }
         let mut painter = ui.painter_at(rect);
         let off = rect.min.to_vec2() - self.scroll;
-        // a freshly opened document pops in: fades up and grows from 96%
-        let open_k = theme::ease_out(((now - self.doc_t0) / 0.45) as f32);
-        if open_k < 1.0 {
-            painter.set_opacity(open_k);
-            ctx.request_repaint();
-        }
+        // every new page pops in (fades up, grows from 96%); deleted ones fade and shrink away
+        let base_painter = painter.clone();
+        let page_fx = |app: &App, id: u64| -> (f32, f32) {
+            let pop = app.page_seen.get(&id).map(|t| theme::ease_out(((now - t) / 0.45) as f32)).unwrap_or(1.0);
+            let del = app.deleting.as_ref().filter(|(ids, _)| ids.contains(&id)).map(|(_, t0)| theme::ease_out(((now - t0) / 0.22) as f32)).unwrap_or(0.0);
+            ((0.96 + 0.04 * pop) * (1.0 - 0.03 * del), pop * (1.0 - del))
+        };
         let first = Self::page_at(&rects, self.scroll.y - 40.0);
         let mut visible = vec![];
         let snap = |p: Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
@@ -693,13 +872,26 @@ impl App {
             }
             // whole device pixels, so tiles land exactly on the screen's pixel grid
             let r = Rect::from_min_size(snap(r0.min), r0.size());
-            let r = if open_k < 1.0 { Rect::from_center_size(r.center(), r.size() * (0.96 + 0.04 * open_k)) } else { r };
+            let (sc, _) = page_fx(self, self.pages[i].id);
+            let r = if sc < 0.9999 { Rect::from_center_size(r.center(), r.size() * sc) } else { r };
             visible.push((i, r));
         }
         let mut touched_tiles = vec![];
         let mut touched_thumbs = vec![];
         for &(i, r) in &visible {
             let pg = &self.pages[i];
+            let (_, op) = page_fx(self, pg.id);
+            if op < 1.0 {
+                ctx.request_repaint();
+            }
+            painter = base_painter.clone();
+            painter.multiply_opacity(op);
+            if let (Some(spin), Some((s, idx))) = (self.spin_at(pg.id, now), pg.src) {
+                // turning after a rotate: show the previous picture spinning into place
+                self.draw_spin(&painter, r, s, idx, spin);
+                ctx.request_repaint();
+                continue;
+            }
             painter.add(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if pal.dark { 80 } else { 30 }) }.as_shape(r, 3));
             painter.add(egui::epaint::Shadow { offset: [0, 1], blur: 2, spread: 0, color: Color32::from_black_alpha(15) }.as_shape(r, 3));
             painter.rect_filled(r, 3.0, Color32::WHITE);
@@ -813,7 +1005,11 @@ impl App {
         if self.find.want_jump {
             self.jump_to_hit(&ctx, &rects);
         }
-        resp.context_menu(|ui| self.view_menu(ui));
+        if resp.secondary_clicked() && self.edit {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.view_menu(&ctx, p);
+            }
+        }
     }
 
     fn side_reveal_soft(&mut self) {
@@ -907,6 +1103,22 @@ impl App {
     fn view_input(&mut self, ctx: &Context, resp: &Response, rects: &[Rect], off: Vec2, _pal: &Pal) {
         let (pressed, down, released, pos, dbl, sec) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.interact_pos(), i.pointer.button_double_clicked(PointerButton::Primary), i.pointer.secondary_pressed()));
         let Some(pos) = pos else { return };
+        // the middle button drags the view around; the left button never moves the page
+        let (mid_pressed, mid_down) = ctx.input(|i| (i.pointer.button_pressed(PointerButton::Middle), i.pointer.button_down(PointerButton::Middle)));
+        if mid_pressed && resp.contains_pointer() {
+            self.drag = Drag::Pan { last: pos };
+        }
+        if let Drag::Pan { last } = &mut self.drag {
+            if mid_down {
+                let d = pos - *last;
+                *last = pos;
+                self.scroll -= d;
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            } else {
+                self.drag = Drag::None;
+            }
+            return;
+        }
         if sec && resp.contains_pointer() {
             self.ctx_target = self.page_under(pos).map(|(i, r)| {
                 let pg = &self.pages[i];
@@ -932,7 +1144,6 @@ impl App {
             }
             let hit = self.page_under(pos);
             if !self.edit || hit.is_none() {
-                self.drag = Drag::Pan { last: pos };
                 if self.edit {
                     self.mark_sel = None;
                 }
@@ -981,8 +1192,6 @@ impl App {
                         }
                         self.edit_created = true;
                         self.start_editing(pg.id, id);
-                    } else {
-                        self.drag = Drag::Pan { last: pos };
                     }
                 }
                 Tool::Draw => {
@@ -1239,80 +1448,6 @@ impl App {
         }
     }
 
-    fn view_menu(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let Some((pid, mark)) = self.ctx_target else {
-            ui.close_menu();
-            return;
-        };
-        let Some(i) = self.pages.iter().position(|p| p.id == pid) else { return };
-        if !self.edit {
-            if ui.button("Export this page…").clicked() {
-                self.sel = [pid].into();
-                self.open_export_sel();
-                ui.close_menu();
-            }
-            if ui.button("Edit").clicked() {
-                self.set_edit(&ctx, true);
-                ui.close_menu();
-            }
-            return;
-        }
-        if let Some(mid) = mark {
-            if ui.button("Copy").clicked() {
-                self.clip = self.mark(pid, mid).cloned();
-                ui.close_menu();
-            }
-            if ui.button("Duplicate").clicked() {
-                let keep = self.clip.take();
-                self.clip = self.mark(pid, mid).cloned();
-                self.paste_mark(Some(pid));
-                self.clip = keep;
-                ui.close_menu();
-            }
-            if ui.button("Bring to front").clicked() {
-                self.snapshot();
-                if let Some(p) = self.page_mut(pid) {
-                    if let Some(k) = p.marks.iter().position(|m| m.id() == mid) {
-                        let m = p.marks.remove(k);
-                        p.marks.push(m);
-                    }
-                }
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button(RichText::new("Delete").color(theme::pal(&ctx).danger)).clicked() {
-                self.mark_sel = Some((pid, mid));
-                self.delete_mark();
-                ui.close_menu();
-            }
-            return;
-        }
-        self.sel = [pid].into();
-        if ui.add_enabled(self.clip.is_some(), Button::new("Paste")).clicked() {
-            self.paste_mark(Some(pid));
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui.button("Rotate page right").clicked() {
-            self.rotate(90);
-            ui.close_menu();
-        }
-        if ui.button("Insert blank page after").clicked() {
-            self.insert_blank(&ctx, i);
-            ui.close_menu();
-        }
-        if ui.button("Insert PDF after…").clicked() {
-            ui.close_menu();
-            self.open_dialog(Some(i + 1));
-        }
-        ui.separator();
-        if ui.button(RichText::new("Delete page").color(theme::pal(&ctx).danger)).clicked() {
-            self.delete_pages(&ctx);
-            ui.close_menu();
-        }
-    }
-
     fn jump_to_hit(&mut self, ctx: &Context, rects: &[Rect]) {
         let Some(h) = self.find.hits.get(self.find.cur).cloned() else {
             self.find.want_jump = false;
@@ -1455,7 +1590,7 @@ impl App {
         let t = fade;
         Area::new(Id::new("edit_tb")).order(Order::Foreground).fixed_pos(pivot).pivot(Align2::CENTER_TOP).show(ctx, |ui| {
             ui.multiply_opacity(t);
-            Frame::NONE.fill(pal.raise).stroke(Stroke::new(1.0, pal.line)).corner_radius(14).inner_margin(Margin::same(5)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+            Frame::NONE.fill(pal.raise.gamma_multiply(0.94)).stroke(Stroke::new(1.0, pal.line2)).corner_radius(14).inner_margin(Margin::same(5)).shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if pal.dark { 90 } else { 30 }) }).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let tools = [(Tool::Select, Ic::Select, "Select & move (V)", ""), (Tool::Text, Ic::Text, "Text (T)", "Text"), (Tool::Draw, Ic::Draw, "Draw (D)", "Draw"), (Tool::Highlight, Ic::Highlight, "Highlight (H)", "Highlight"), (Tool::Redact, Ic::Redact, "Redact (R): permanently removes what's underneath when you export", "Redact")];
@@ -1463,17 +1598,21 @@ impl App {
                     let start = ui.cursor().min;
                     let ind = ui.painter().add(Shape::Noop);
                     for (tool, ic, tip, label) in tools {
-                        let font = FontId::proportional(13.0);
-                        let g = (!label.is_empty()).then(|| ui.painter().layout_no_wrap(label.to_string(), font, pal.ink));
-                        let w = 34.0 + g.as_ref().map(|g| g.size().x + 4.0).unwrap_or(0.0);
-                        let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+                        // web: 32px tall, 10px padding, icon + 6px + label; muted, ink on hover,
+                        // accent (medium weight) when chosen
                         let on = self.tool == tool;
-                        let c = if on { pal.acc } else if resp.hovered() { pal.ink } else { pal.mute };
-                        icon(ui.painter(), Rect::from_min_size(r.min, vec2(34.0, 32.0)), ic, c);
+                        let font = if on { FontId::new(13.0, FontFamily::Name("medium".into())) } else { FontId::proportional(13.0) };
+                        let g = (!label.is_empty()).then(|| ui.painter().layout_no_wrap(label.to_string(), font, pal.ink));
+                        let w = 20.0 + 16.0 + g.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+                        let h = theme::anim(ctx, resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                        let isc = theme::anim(ctx, resp.id.with("i"), if resp.hovered() { 1.08 } else { 1.0 }, 0.25, theme::spring);
+                        let c = if on { pal.acc } else { theme::lerp_c(pal.mute, pal.ink, h) };
+                        theme::icon_t(ui.painter(), Rect::from_center_size(pos2(r.min.x + 10.0 + 8.0, r.center().y), vec2(16.0, 16.0)), ic, c, isc, 0.0);
                         if let Some(g) = g {
-                            ui.painter().galley(pos2(r.min.x + 30.0, r.center().y - g.size().y / 2.0), g, c);
+                            ui.painter().galley(pos2(r.min.x + 10.0 + 16.0 + 6.0, r.center().y - g.size().y / 2.0), g, c);
                         }
-                        if resp.on_hover_text(tip).clicked() {
+                        if resp.tip(tip).clicked() {
                             self.set_tool(ctx, tool);
                         }
                         rects.push((tool, r));
@@ -1483,48 +1622,68 @@ impl App {
                         let w = theme::anim(ctx, Id::new("ind_w"), r.width(), 0.3, theme::spring);
                         ui.painter().set(ind, Shape::rect_filled(Rect::from_min_size(pos2(start.x + x, r.min.y), vec2(w, r.height())), 9.0, pal.acc_soft));
                     }
-                    ui.add_space(6.0);
-                    let (sep, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
-                    ui.painter().rect_filled(sep, 0.0, pal.line);
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    let (sep, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+                    ui.painter().rect_filled(sep, 0.0, pal.line2);
+                    ui.add_space(8.0);
                     for c in COLORS {
-                        let (r, resp) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::click());
-                        let hv = ctx.animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
-                        let rad = 8.0 + 1.5 * hv;
-                        ui.painter().circle(r.center(), rad, c32(c), Stroke::new(1.0, pal.line));
-                        if self.color == c {
-                            ui.painter().circle_stroke(r.center(), rad + 3.0, Stroke::new(1.5, pal.acc));
+                        // 18px swatches that grow on hover; the chosen one gets an accent ring
+                        let (r, resp) = ui.allocate_exact_size(vec2(23.0, 32.0), Sense::click());
+                        let s = theme::anim(ctx, resp.id.with("h"), if resp.hovered() { 1.15 } else { 1.0 }, 0.2, theme::spring);
+                        let rad = 9.0 * s;
+                        let chosen = theme::anim(ctx, resp.id.with("on"), if self.color == c { 1.0 } else { 0.0 }, 0.2, theme::ease_out);
+                        if chosen > 0.0 {
+                            ui.painter().circle_stroke(r.center(), rad + 2.0 + 0.75, Stroke::new(1.5, pal.acc.gamma_multiply(chosen)));
                         }
+                        ui.painter().circle_filled(r.center(), rad, c32(c));
+                        ui.painter().circle_stroke(r.center(), rad - 0.5, Stroke::new(1.0, pal.line2));
                         if resp.clicked() {
                             self.color = c;
                             self.apply_style(Some(c), None);
                         }
                     }
-                    ui.add_space(6.0);
-                    Frame::NONE.stroke(Stroke::new(1.0, pal.line)).corner_radius(8).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        if ibtn(ui, pal, Ic::Minus, "Smaller", true, false).clicked() {
-                            self.size = (self.size - if self.size > 24.0 { 4.0 } else { 1.0 }).max(4.0);
-                            self.apply_style(None, Some(self.size));
-                        }
-                        ui.add_sized(vec2(28.0, 32.0), Label::new(RichText::new(format!("{:.0}", self.size)).size(13.0)));
-                        if ibtn(ui, pal, Ic::Plus, "Bigger", true, false).clicked() {
-                            self.size = (self.size + if self.size >= 24.0 { 4.0 } else { 1.0 }).min(144.0);
-                            self.apply_style(None, Some(self.size));
-                        }
-                    });
-                    ui.add_space(6.0);
-                    let (sep, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
-                    ui.painter().rect_filled(sep, 0.0, pal.line);
                     ui.add_space(4.0);
-                    if ibtn(ui, pal, Ic::Undo, "Undo (Ctrl+Z)", !self.undo.is_empty(), false).clicked() {
+                    // size stepper: − 14 +
+                    ui.allocate_ui_with_layout(vec2(80.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        Frame::NONE.stroke(Stroke::new(1.0, pal.line2)).corner_radius(8).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let step = |ui: &mut Ui, sym: &str, tip: &str| -> bool {
+                                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 28.0), Sense::click());
+                                let h = theme::anim(ui.ctx(), resp.id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                                let press = if resp.is_pointer_button_down_on() { 0.96 } else { 1.0 };
+                                ui.painter().rect_filled(Rect::from_center_size(r.center(), r.size() * press), 7.0, theme::lerp_c(Color32::TRANSPARENT, pal.hover, h));
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, sym, FontId::proportional(14.0), pal.ink);
+                                resp.tip(tip).clicked()
+                            };
+                            if step(ui, "−", "Smaller") {
+                                self.size = (self.size - if self.size > 24.0 { 4.0 } else { 1.0 }).max(4.0);
+                                self.apply_style(None, Some(self.size));
+                            }
+                            let (r, _) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::hover());
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{:.0}", self.size), FontId::proportional(13.0), pal.ink);
+                            if step(ui, "+", "Bigger") {
+                                self.size = (self.size + if self.size >= 24.0 { 4.0 } else { 1.0 }).min(144.0);
+                                self.apply_style(None, Some(self.size));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let (sep, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+                    ui.painter().rect_filled(sep, 0.0, pal.line2);
+                    ui.add_space(4.0);
+                    if ibtn(ui, pal, Ic::Undo, "Undo (Ctrl Z)", !self.undo.is_empty(), false).clicked() {
                         self.restore(false);
                     }
-                    if ibtn(ui, pal, Ic::Redo, "Redo (Ctrl+Y)", !self.redo.is_empty(), false).clicked() {
+                    if ibtn(ui, pal, Ic::Redo, "Redo (Ctrl Y)", !self.redo.is_empty(), false).clicked() {
                         self.restore(true);
                     }
                     ui.add_space(2.0);
-                    if ui.add(Button::new(RichText::new("Done").color(pal.acc).strong()).frame(false).min_size(vec2(56.0, 32.0))).on_hover_text("Leave edit mode (E)").clicked() {
+                    let (dr, dresp) = ui.allocate_exact_size(vec2(56.0, 32.0), Sense::click());
+                    let dh = theme::anim(ctx, dresp.id.with("h"), if dresp.hovered() { 1.0 } else { 0.0 }, 0.15, theme::ease_out);
+                    let dp = if dresp.is_pointer_button_down_on() { 0.96 } else { 1.0 };
+                    ui.painter().rect_filled(Rect::from_center_size(dr.center(), dr.size() * dp), 8.0, theme::lerp_c(Color32::TRANSPARENT, pal.hover, dh));
+                    ui.painter().text(dr.center(), Align2::CENTER_CENTER, "Done", FontId::new(13.0 * dp, FontFamily::Name("medium".into())), pal.acc);
+                    if dresp.tip("Done (E)").clicked() {
                         self.set_edit(ctx, false);
                     }
                 });
@@ -2330,4 +2489,113 @@ fn shimmer(p: &Painter, r: Rect, now: f64) {
         }
     }
     p.add(mesh);
+}
+
+/// Web-style tooltips: `resp.tip("Find (Ctrl F)")` shows "Find" with a key chip for the part in
+/// brackets, below the control, after a short delay.
+trait Tip {
+    fn tip(self, text: &str) -> Self;
+}
+#[derive(Clone)]
+struct TipReq {
+    id: Id,
+    rect: Rect,
+    text: String,
+}
+impl Tip for Response {
+    fn tip(self, text: &str) -> Self {
+        if self.hovered() && !text.is_empty() && !self.ctx.input(|i| i.pointer.any_down()) {
+            self.ctx.data_mut(|d| d.insert_temp(Id::new("tip_req"), TipReq { id: self.id, rect: self.rect, text: text.to_string() }));
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TipState {
+    id: Option<Id>,
+    since: f64,
+    last_shown: f64,
+    blocked: Option<Id>,
+}
+
+fn tooltip_overlay(ctx: &Context, pal: &Pal) {
+    let now = ctx.input(|i| i.time);
+    let req = ctx.data_mut(|d| {
+        let r = d.get_temp::<TipReq>(Id::new("tip_req"));
+        d.remove::<TipReq>(Id::new("tip_req"));
+        r
+    });
+    let mut st = ctx.data_mut(|d| d.get_temp::<TipState>(Id::new("tip_state"))).unwrap_or_default();
+    let pressed = ctx.input(|i| i.pointer.any_pressed());
+    let save = |st: TipState| ctx.data_mut(|d| d.insert_temp(Id::new("tip_state"), st));
+    let Some(req) = req else {
+        if st.id.is_some() {
+            st.id = None;
+        }
+        st.blocked = None;
+        save(st);
+        return;
+    };
+    if pressed {
+        st.blocked = Some(req.id);
+    }
+    if st.blocked == Some(req.id) {
+        st.id = None;
+        save(st);
+        return;
+    }
+    if st.id != Some(req.id) {
+        st.id = Some(req.id);
+        st.since = now;
+    }
+    // quick when moving between buttons, a pause on first hover
+    let warm = now - st.last_shown < 0.4;
+    let delay = if warm { 0.08 } else { 0.45 };
+    let age = now - st.since;
+    if age < delay {
+        save(st);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay - age + 0.005));
+        return;
+    }
+    let shown_for = (age - delay) as f32;
+    st.last_shown = now;
+    save(st);
+    if shown_for < 0.22 {
+        ctx.request_repaint();
+    } else {
+        // keep "warm" ticking without redrawing every frame
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+    }
+    let (label, key) = match req.text.rfind(" (") {
+        Some(k) if req.text.ends_with(')') => (req.text[..k].to_string(), Some(req.text[k + 2..req.text.len() - 1].replace("Ctrl+", "Ctrl "))),
+        _ => (req.text.clone(), None),
+    };
+    let font = FontId::new(12.0, FontFamily::Name("medium".into()));
+    let kfont = FontId::new(10.5, FontFamily::Name("medium".into()));
+    let g = ctx.fonts(|f| f.layout_no_wrap(label, font.clone(), pal.bg));
+    let kg = key.map(|k| ctx.fonts(|f| f.layout_no_wrap(k, kfont.clone(), pal.bg)));
+    let kw = kg.as_ref().map(|k| k.size().x + 10.0 + 6.0).unwrap_or(0.0);
+    let size = vec2(g.size().x + kw + 18.0, 26.0);
+    let screen = ctx.screen_rect();
+    let x = (req.rect.center().x - size.x / 2.0).clamp(8.0, screen.max.x - size.x - 8.0);
+    let mut y = req.rect.max.y + 8.0;
+    if y + 30.0 > screen.max.y {
+        y = req.rect.min.y - 36.0;
+    }
+    let r = Rect::from_min_size(pos2(x, y), size);
+    let t = theme::spring((shown_for / 0.2).min(1.0));
+    let op = (shown_for / 0.14).min(1.0);
+    let layer = LayerId::new(Order::Tooltip, Id::new("web_tip"));
+    spring_layer(ctx, layer, r.center_top(), t, -3.0, 0.97);
+    let mut p = ctx.layer_painter(layer);
+    p.set_opacity(op);
+    p.add(egui::epaint::Shadow { offset: [0, 6], blur: 16, spread: 0, color: Color32::from_black_alpha(70) }.as_shape(r, 7));
+    p.rect_filled(r, 7.0, pal.ink);
+    p.galley(pos2(r.min.x + 9.0, r.center().y - g.size().y / 2.0), g, pal.bg);
+    if let Some(kg) = kg {
+        let kr = Rect::from_min_size(pos2(r.max.x - 9.0 - kg.size().x - 10.0, r.center().y - 8.5), vec2(kg.size().x + 10.0, 17.0));
+        p.rect_stroke(kr, 4.0, Stroke::new(1.0, pal.bg.gamma_multiply(0.3)), StrokeKind::Inside);
+        p.galley(kr.center() - kg.size() / 2.0, kg, pal.bg);
+    }
 }
